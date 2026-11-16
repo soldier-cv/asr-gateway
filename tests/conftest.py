@@ -75,5 +75,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, isolate_shared_process_state: Non
     for var in _PROXY_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("ASR_GATEWAY_API_KEY", raising=False)
+    # 测试进程不要在仓库 secrets/ 里生成管理令牌。各用例要测自动生成时自己删掉它。
+    monkeypatch.setenv("ADMIN_TOKEN", "pytest-admin-token")
     yield
     support.reset_fakes()

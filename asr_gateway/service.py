@@ -135,8 +135,12 @@ class ASRService:
     # ------------------------------------------------------------------ #
     # stream
     # ------------------------------------------------------------------ #
-    async def stream(self, websocket: WebSocket) -> None:
-        """客户端 WS 会话：握手 → 选账号 → 双向转发 → 计量。"""
+    async def stream(self, websocket: WebSocket, *, authorize: Any = None) -> None:
+        """客户端 WS 会话：握手 → 令牌校验 → 选账号 → 双向转发 → 计量。
+
+        ``authorize`` 在读完 start 帧之后才调用。校验失败只回 error 并关闭，
+        不会打开厂商会话，因此 start 之后到达的音频不会被转发。
+        """
         settings = self.settings
         try:
             handshake = await self._read_handshake(websocket, settings)
@@ -145,6 +149,25 @@ class ASRService:
             await self._safe_close(websocket)
             return
 
+        permit = None
+        if authorize is not None:
+            try:
+                permit = authorize()
+            except GatewayError as exc:
+                await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+                await self._safe_close(websocket)
+                return
+
+        try:
+            await self._stream_session(websocket, settings, handshake, permit)
+        finally:
+            if permit is not None:
+                permit.release()
+                permit.release_stream()
+
+    async def _stream_session(
+        self, websocket: WebSocket, settings: Settings, handshake: dict[str, Any], permit: Any
+    ) -> None:
         config = StreamConfig(
             audio_format=handshake.get("format", "pcm"),
             sample_rate=int(handshake.get("sample_rate", 16000) or 16000),
@@ -183,10 +206,12 @@ class ASRService:
                 logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
                 await session.close()
                 continue
-            # 连接已建立：告知客户端由谁提供服务
+            # 连接已建立：告知客户端由谁提供服务。令牌额度在会话建立时入账，失败切换厂商不重复记。
             await self._safe_send(
                 websocket, {"type": "ready", "provider": spec.name, "provider_type": spec.type}
             )
+            if permit is not None:
+                permit.commit()
             try:
                 text = await self._pump(websocket, session, settings)
             except ProviderError as exc:

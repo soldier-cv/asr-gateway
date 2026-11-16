@@ -55,11 +55,14 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="python -m asr_gateway.apikeys", description="管理网关 API Key")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    create_p = sub.add_parser("create", help="创建一个 API Key（明文只打印一次）")
-    create_p.add_argument("--name", required=True, help="key 名称，例如 admin / internal-bot")
-    list_p = sub.add_parser("list", help="列出已存在的 key（只显示元信息）")
+    create_p = sub.add_parser("create", help="发放一枚调用方令牌（明文只打印一次）")
+    create_p.add_argument("--name", required=True, help="令牌名称，例如 internal-bot")
+    create_p.add_argument("--business", default=None, help="业务绑定，默认与 name 相同")
+    create_p.add_argument("--monthly-limit", dest="monthly_limit", type=int, default=None, help="月度成功次数上限，省略表示不限")
+    create_p.add_argument("--max-concurrent-stream", dest="max_concurrent_stream", type=int, default=1)
+    list_p = sub.add_parser("list", help="列出已存在的令牌（只显示元信息，不含明文）")
     list_p.add_argument("--name", help="按名称过滤")
-    dis_p = sub.add_parser("disable", help="禁用一个 key")
+    dis_p = sub.add_parser("disable", help="停用一个令牌")
     dis_p.add_argument("--name", required=True)
     for p in (create_p, list_p, dis_p):
         p.add_argument("--db", default=None, help="sqlite 路径（默认取 providers.yaml 的 settings.database_path）")
@@ -78,28 +81,56 @@ def main(argv: list[str] | None = None) -> int:
     store.init_schema()
 
     if args.cmd == "create":
-        raw = generate_api_key()
-        store.add_api_key(args.name, hash_api_key(raw))
-        print(f"已创建 API Key（name={args.name}）。明文只显示这一次，请立即保存：\n")
-        print(f"  {raw}\n")
+        from .tokens import TokenService
+
+        service = TokenService(store)
+        created = service.issue(
+            name=args.name,
+            scopes=["short", "file", "stream"],
+            business=args.business or args.name,
+            monthly_limit=args.monthly_limit,
+            max_concurrent_stream=args.max_concurrent_stream,
+        )
+        # 旧式 api_keys 表同步一份哈希，便于 `authorize()` 与停用命令按名称找到它。
+        # 数据面认的是 tokens 表里的同一枚哈希，明文只出现在下面这一次打印里。
+        store.add_api_key(args.name, hash_api_key(created["token"]))
+        print(f"已发放令牌（name={args.name}，prefix={created['key_prefix']}）。明文只显示这一次，请立即保存：\n")
+        print(f"  {created['token']}\n")
         print("使用方式：请求头  X-API-Key: <上面的明文>")
+        service.close()
         return 0
     if args.cmd == "list":
-        rows = store.list_api_keys()
+        from .tokens import TokenService
+
+        service = TokenService(store)
+        try:
+            rows = service.usage_view()["tokens"]
+        finally:
+            service.close()
         if args.name:
             rows = [r for r in rows if r["name"] == args.name]
         if not rows:
-            print("（没有 API Key；用 `create --name <名字>` 创建一个）")
+            print("（没有令牌；用 `create --name <名字>` 发放一枚）")
             return 0
         for r in rows:
+            limit = "不限" if r["monthly_limit"] is None else str(r["monthly_limit"])
             print(
-                f"id={r['id']} name={r['name']} enabled={bool(r['enabled'])} "
+                f"id={r['id']} name={r['name']} prefix={r['key_prefix']} business={r['business']} "
+                f"scopes={','.join(r['scopes'])} monthly_limit={limit} enabled={bool(r['enabled'])} "
                 f"created_at={r['created_at']} last_used_at={r['last_used_at']}"
             )
         return 0
     if args.cmd == "disable":
-        ok = store.disable_api_key(args.name)
-        print("已禁用" if ok else "未找到该 key")
+        from .tokens import TokenService
+
+        service = TokenService(store)
+        try:
+            disabled_tokens = service.disable_by_name(args.name)
+        finally:
+            service.close()
+        disabled_legacy = store.disable_api_key(args.name)
+        ok = disabled_tokens > 0 or disabled_legacy
+        print("已停用" if ok else "未找到该令牌")
         return 0 if ok else 1
     return 1
 

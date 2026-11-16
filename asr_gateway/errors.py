@@ -25,6 +25,11 @@ class ErrorCode(StrEnum):
     CONFIG_ERROR = "CONFIG_ERROR"
     NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
+    SCOPE_DENIED = "SCOPE_DENIED"
+    TOKEN_DISABLED = "TOKEN_DISABLED"
+    CONCURRENT_LIMIT = "CONCURRENT_LIMIT"
+    FORBIDDEN = "FORBIDDEN"
+    NOT_FOUND = "NOT_FOUND"
 
 
 DEFAULT_STATUS: dict[ErrorCode, int] = {
@@ -41,6 +46,11 @@ DEFAULT_STATUS: dict[ErrorCode, int] = {
     ErrorCode.CONFIG_ERROR: 500,
     ErrorCode.NOT_IMPLEMENTED: 501,
     ErrorCode.INTERNAL_ERROR: 500,
+    ErrorCode.SCOPE_DENIED: 403,
+    ErrorCode.TOKEN_DISABLED: 403,
+    ErrorCode.CONCURRENT_LIMIT: 429,
+    ErrorCode.FORBIDDEN: 403,
+    ErrorCode.NOT_FOUND: 404,
 }
 
 
@@ -158,3 +168,36 @@ class BadRequest(GatewayError):
 class ConfigError(GatewayError):
     def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(ErrorCode.CONFIG_ERROR, message, details=details)
+
+
+class ScopeDenied(GatewayError):
+    """令牌存在且启用，但 scopes 不含当前能力。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.SCOPE_DENIED, message)
+
+
+class TokenDisabled(GatewayError):
+    """令牌记录还在，但已被停用。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.TOKEN_DISABLED, message)
+
+
+class ConcurrentLimit(GatewayError):
+    """令牌的实时并发已满。直接拒绝，不排队。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.CONCURRENT_LIMIT, message)
+
+
+class Forbidden(GatewayError):
+    """凭证有效，但无权进入这条路由（agent 令牌碰管理面）。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.FORBIDDEN, message)
+
+
+class NotFound(GatewayError):
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.NOT_FOUND, message)

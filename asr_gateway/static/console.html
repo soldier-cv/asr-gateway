@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASR 网关控制台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #101418;
+    --panel: #171d22;
+    --ink: #e7eee9;
+    --muted: #93a199;
+    --line: #2c3832;
+    --accent: #8fd0a8;
+    --danger: #e08b8b;
+    --warn: #e0c58a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  }
+  header, main { width: min(1080px, calc(100% - 32px)); margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 28px 0 8px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
+  h2 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
+  p.note { color: var(--muted); margin: 8px 0 0; }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+    margin: 16px 0;
+  }
+  svg.icon { width: 18px; height: 18px; stroke: var(--accent); fill: none; stroke-width: 1.7; }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  input, button { font: inherit; color: var(--ink); }
+  input[type="text"], input[type="password"], input[type="number"] {
+    width: 100%;
+    background: #0e1316;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  button {
+    background: #24302a;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 12px;
+    cursor: pointer;
+  }
+  button.primary { background: #1f4d38; border-color: #2f6d4e; }
+  button.danger { background: #4a2a2a; border-color: #7a4040; color: #ffd7d7; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .scopes { display: flex; gap: 12px; align-items: center; min-height: 38px; }
+  .actions { display: flex; gap: 8px; align-items: end; }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: 13px; }
+  th { color: var(--muted); font-weight: 500; }
+  .scroll { overflow-x: auto; }
+  .bar { height: 8px; background: #0e1316; border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .bar.warn > span { background: var(--warn); }
+  .bar.full > span { background: var(--danger); }
+  .flash { min-height: 1.4em; color: var(--warn); }
+  .modal {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.62);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal[hidden] { display: none; }
+  .dialog { width: min(520px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  code.secret {
+    display: block; margin: 12px 0; padding: 12px; background: #0e1316;
+    border-radius: 8px; word-break: break-all; font-family: ui-monospace, monospace;
+  }
+  #gate { max-width: 420px; }
+  .health-list { margin: 8px 0 0; padding: 0; list-style: none; }
+  .health-list li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .row-actions input[type="number"] { width: 88px; }
+  @media (max-width: 800px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>ASR 网关控制台</h1>
+  <button id="forget" type="button" hidden>更换管理令牌</button>
+</header>
+<main>
+  <p id="flash" class="flash"></p>
+  <section id="gate">
+    <h2>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>
+      管理令牌
+    </h2>
+    <p class="note">只保存在这台浏览器里。服务端不会把明文写进页面。</p>
+    <form id="gate-form">
+      <label for="admin-token">管理令牌</label>
+      <input id="admin-token" type="password" autocomplete="off" required>
+      <div class="actions" style="margin-top:12px">
+        <button class="primary" type="submit">进入</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="panel-tokens" hidden>
+    <h2>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="3"></circle><path d="M11 12h10l-2 2 2 2h-3"></path></svg>
+      令牌
+    </h2>
+    <p class="note">发放、吊销、启停、调整限额。明文只在发放成功后出现一次。</p>
+    <form id="issue-form">
+      <div class="grid">
+        <div>
+          <label for="token-name">名称</label>
+          <input id="token-name" name="name" type="text" required maxlength="64">
+        </div>
+        <div>
+          <label for="token-business">业务</label>
+          <input id="token-business" name="business" type="text" required maxlength="64" placeholder="采数盒语音">
+        </div>
+        <div>
+          <label for="token-limit">月度上限（次，空则不限）</label>
+          <input id="token-limit" name="monthly_limit" type="number" min="0" step="1">
+        </div>
+        <div>
+          <label for="token-concurrent">实时并发</label>
+          <input id="token-concurrent" name="max_concurrent_stream" type="number" min="0" step="1" value="1" required>
+        </div>
+      </div>
+      <div style="margin-top:12px">
+        <label>范围</label>
+        <div class="scopes">
+          <label><input type="checkbox" name="scope" value="short" checked> 短音频</label>
+          <label><input type="checkbox" name="scope" value="file" checked> 录音文件</label>
+          <label><input type="checkbox" name="scope" value="stream" checked> 实时识别</label>
+        </div>
+      </div>
+      <div class="actions" style="margin-top:12px">
+        <button class="primary" id="issue-btn" type="submit">发放</button>
+      </div>
+    </form>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>名称</th><th>前缀</th><th>业务</th><th>范围</th><th>用量</th><th>状态</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="token-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-usage" hidden>
+    <h2>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5"></path><path d="M4 19h16"></path><path d="M8 16v-5"></path><path d="M12 16V8"></path><path d="M16 16v-8"></path></svg>
+      用量
+    </h2>
+    <p class="note">各令牌与各业务的已用、上限、剩余、重置日。业务行是名下令牌的合计，每枚令牌单独记账。</p>
+    <h3>令牌</h3>
+    <div class="scroll"><table><thead><tr><th>名称</th><th>业务</th><th>已用</th><th>上限</th><th>剩余</th><th>重置日</th></tr></thead><tbody id="usage-tokens"></tbody></table></div>
+    <h3>业务</h3>
+    <div class="scroll"><table><thead><tr><th>业务</th><th>令牌数</th><th>已用</th><th>上限</th><th>剩余</th><th>重置日</th></tr></thead><tbody id="usage-business"></tbody></table></div>
+  </section>
+
+  <section id="panel-health" hidden>
+    <h2>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>
+      状态
+    </h2>
+    <p class="note">网关进程与账号池。</p>
+    <ul class="health-list" id="health-body"></ul>
+  </section>
+</main>
+
+<div id="secret-modal" class="modal" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="secret-title">
+    <h2 id="secret-title">请立即保存明文</h2>
+    <p class="note">关闭此窗口后无法再次查看。</p>
+    <code class="secret" id="secret-once"></code>
+    <div class="actions">
+      <button type="button" id="secret-copy" class="primary">复制</button>
+      <button type="button" id="secret-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var STORAGE = "asrAdminToken";
+  var flash = document.getElementById("flash");
+  var gate = document.getElementById("gate");
+  var panels = ["panel-tokens", "panel-usage", "panel-health"].map(function (id) {
+    return document.getElementById(id);
+  });
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch];
+    });
+  }
+
+  function say(text) { flash.textContent = text || ""; }
+
+  function adminToken() { return localStorage.getItem(STORAGE) || ""; }
+
+  function showApp(on) {
+    gate.hidden = on;
+    panels.forEach(function (node) { node.hidden = !on; });
+    document.getElementById("forget").hidden = !on;
+  }
+
+  async function api(path, options) {
+    var opts = options || {};
+    var headers = {"Authorization": "Bearer " + adminToken()};
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+    }
+    var resp = await fetch(path, {method: opts.method || "GET", headers: headers, body: opts.body});
+    var text = await resp.text();
+    var data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (err) { data = null; }
+    }
+    if (resp.status === 401) {
+      showApp(false);
+      say((data && data.error && data.error.message) || "管理令牌无效");
+      throw new Error("unauthorized");
+    }
+    if (!resp.ok) {
+      throw new Error((data && data.error && data.error.message) || ("请求失败 " + resp.status));
+    }
+    return data;
+  }
+
+  function limitText(item) {
+    if (item.unlimited) return "不限";
+    if (item.monthly_limit != null) return String(item.monthly_limit);
+    if (item.limit != null) return String(item.limit);
+    return "不限";
+  }
+
+  function remainText(item) {
+    if (item.unlimited || item.remaining == null) return "不限";
+    return String(item.remaining);
+  }
+
+  function bar(used, limit, unlimited) {
+    if (unlimited || limit == null) {
+      return '<div class="bar"><span style="width:0"></span></div>';
+    }
+    var pct = Number(limit) === 0 ? 100 : Math.max(0, Math.min(100, Math.round((Number(used) / Number(limit)) * 100)));
+    var klass = pct >= 100 ? "bar full" : (pct >= 80 ? "bar warn" : "bar");
+    return '<div class="' + klass + '"><span style="width:' + pct + '%"></span></div>';
+  }
+
+  function renderTokens(rows) {
+    var body = document.getElementById("token-table");
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="7">暂无令牌</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(function (row) {
+      var scopes = (row.scopes || []).map(function (scope) {
+        var checked = " checked";
+        return '<label><input type="checkbox" data-scope="' + esc(scope) + '" value="' + esc(scope) + '"' + checked + "> " + esc(scope) + "</label>";
+      }).join(" ");
+      ["short", "file", "stream"].forEach(function (scope) {
+        if ((row.scopes || []).indexOf(scope) === -1) {
+          scopes += ' <label><input type="checkbox" value="' + scope + '"> ' + scope + "</label>";
+        }
+      });
+      var limitValue = row.monthly_limit == null ? "" : String(row.monthly_limit);
+      return "<tr data-id=\"" + row.id + "\">" +
+        "<td>" + esc(row.name) + "</td>" +
+        "<td><code>" + esc(row.key_prefix) + "</code></td>" +
+        "<td>" + esc(row.business) + "</td>" +
+        "<td class=\"scopes-cell\">" + scopes + "</td>" +
+        "<td>" + esc(row.used) + " / " + esc(limitText(row)) + "<br>剩余 " + esc(remainText(row)) +
+          bar(row.used, row.monthly_limit, row.unlimited) +
+          "<span>重置日 " + esc(row.reset_date) + "</span></td>" +
+        "<td>" + (row.enabled ? "启用" : "停用") + "<br>最近使用 " + esc(row.last_used_at || "无") + "</td>" +
+        "<td><div class=\"row-actions\">" +
+          '<input type="number" min="0" step="1" data-field="limit" placeholder="不限" value="' + esc(limitValue) + '">' +
+          '<input type="number" min="0" step="1" data-field="concurrent" value="' + esc(row.max_concurrent_stream) + '">' +
+          '<button type="button" data-act="save">保存</button>' +
+          '<button type="button" data-act="toggle">' + (row.enabled ? "停用" : "启用") + "</button>" +
+          '<button type="button" class="danger" data-act="revoke">吊销</button>' +
+        "</div></td></tr>";
+    }).join("");
+  }
+
+  function renderUsage(report) {
+    var tokens = report.tokens || [];
+    var businesses = report.businesses || [];
+    document.getElementById("usage-tokens").innerHTML = tokens.map(function (row) {
+      return "<tr><td>" + esc(row.name) + "</td><td>" + esc(row.business) + "</td><td>" + esc(row.used) + "</td><td>" +
+        esc(limitText(row)) + "</td><td>" + esc(remainText(row)) + bar(row.used, row.monthly_limit, row.unlimited) +
+        "</td><td>" + esc(row.reset_date) + "</td></tr>";
+    }).join("") || '<tr><td colspan="6">暂无令牌</td></tr>';
+    document.getElementById("usage-business").innerHTML = businesses.map(function (row) {
+      var unlimited = row.unlimited || row.limit == null;
+      return "<tr><td>" + esc(row.business) + "</td><td>" + esc(row.token_count) + "</td><td>" + esc(row.used) +
+        "</td><td>" + esc(unlimited ? "不限" : row.limit) + "</td><td>" + esc(unlimited ? "不限" : row.remaining) +
+        bar(row.used, row.limit, unlimited) + "</td><td>" + esc(row.reset_date) + "</td></tr>";
+    }).join("") || '<tr><td colspan="6">暂无业务</td></tr>';
+  }
+
+  function renderHealth(data) {
+    var lines = [
+      "状态 " + (data.status || ""),
+      "版本 " + (data.version || ""),
+      "已配置旧式 Key " + (data.api_keys_configured ? "是" : "否"),
+      "已配置令牌 " + (data.tokens_configured ? "是" : "否"),
+      "额度策略 " + ((data.usage_policy) || ""),
+      "配置版本 " + (data.config && data.config.revision != null ? data.config.revision : "")
+    ];
+    (data.providers || []).forEach(function (item) {
+      lines.push(
+        "账号 " + item.name + " / " + item.type + " / " + (item.enabled ? "启用" : "停用") +
+        " / " + (item.capabilities || []).join(" ")
+      );
+    });
+    document.getElementById("health-body").innerHTML = lines.map(function (line) {
+      return "<li>" + esc(line) + "</li>";
+    }).join("");
+  }
+
+  async function refresh() {
+    if (!adminToken()) {
+      showApp(false);
+      return;
+    }
+    try {
+      var listed = await api("/admin/api/tokens");
+      var usage = await api("/usage");
+      var health = await api("/health");
+      renderTokens(listed.tokens || []);
+      renderUsage(usage || {});
+      renderHealth(health || {});
+      showApp(true);
+      say("");
+    } catch (err) {
+      if (String(err.message) !== "unauthorized") say(err.message);
+    }
+  }
+
+  document.getElementById("gate-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var value = document.getElementById("admin-token").value.trim();
+    if (!value) return;
+    localStorage.setItem(STORAGE, value);
+    document.getElementById("admin-token").value = "";
+    refresh();
+  });
+
+  document.getElementById("forget").addEventListener("click", function () {
+    localStorage.removeItem(STORAGE);
+    showApp(false);
+    say("已清除本机保存的管理令牌");
+  });
+
+  document.getElementById("issue-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var form = event.currentTarget;
+    var scopes = Array.prototype.map.call(form.querySelectorAll('input[name="scope"]:checked'), function (node) {
+      return node.value;
+    });
+    var limitRaw = document.getElementById("token-limit").value.trim();
+    var payload = {
+      name: document.getElementById("token-name").value.trim(),
+      business: document.getElementById("token-business").value.trim(),
+      scopes: scopes,
+      monthly_limit: limitRaw === "" ? null : Number(limitRaw),
+      max_concurrent_stream: Number(document.getElementById("token-concurrent").value)
+    };
+    var button = document.getElementById("issue-btn");
+    button.disabled = true;
+    try {
+      var created = await api("/admin/api/tokens", {method: "POST", json: payload});
+      document.getElementById("secret-once").textContent = created.token || "";
+      document.getElementById("secret-copy").textContent = "复制";
+      document.getElementById("secret-modal").hidden = false;
+      form.reset();
+      document.getElementById("token-concurrent").value = "1";
+      await refresh();
+    } catch (err) {
+      if (String(err.message) !== "unauthorized") say(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.getElementById("token-table").addEventListener("click", async function (event) {
+    var button = event.target.closest("button");
+    if (!button) return;
+    var row = button.closest("tr");
+    var id = row.getAttribute("data-id");
+    var act = button.getAttribute("data-act");
+    try {
+      if (act === "toggle") {
+        var enable = button.textContent === "启用";
+        await api("/admin/api/tokens/" + id, {method: "PATCH", json: {enabled: enable}});
+      } else if (act === "save") {
+        var scopes = Array.prototype.map.call(row.querySelectorAll(".scopes-cell input:checked"), function (node) {
+          return node.value;
+        });
+        var limitNode = row.querySelector('[data-field="limit"]');
+        var concurrentNode = row.querySelector('[data-field="concurrent"]');
+        await api("/admin/api/tokens/" + id, {
+          method: "PATCH",
+          json: {
+            scopes: scopes,
+            monthly_limit: limitNode.value.trim() === "" ? null : Number(limitNode.value),
+            max_concurrent_stream: Number(concurrentNode.value)
+          }
+        });
+      } else if (act === "revoke") {
+        if (button.getAttribute("data-armed") !== "1") {
+          button.setAttribute("data-armed", "1");
+          button.textContent = "确认吊销";
+          return;
+        }
+        await api("/admin/api/tokens/" + id, {method: "DELETE"});
+      }
+      await refresh();
+    } catch (err) {
+      if (String(err.message) !== "unauthorized") say(err.message);
+    }
+  });
+
+  function copySecret() {
+    var text = document.getElementById("secret-once").textContent || "";
+    var done = function () { document.getElementById("secret-copy").textContent = "已复制"; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
+      return;
+    }
+    fallbackCopy(text);
+    done();
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+
+  document.getElementById("secret-copy").addEventListener("click", copySecret);
+  document.getElementById("secret-close").addEventListener("click", function () {
+    document.getElementById("secret-once").textContent = "";
+    document.getElementById("secret-modal").hidden = true;
+  });
+
+  if (adminToken()) refresh();
+})();
+</script>
+</body>
+</html>

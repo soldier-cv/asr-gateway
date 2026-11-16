@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -55,6 +56,34 @@ CREATE TABLE IF NOT EXISTS api_keys (
     last_used_at INTEGER,
     enabled      INTEGER NOT NULL DEFAULT 1
 );
+
+-- 调用方令牌。明文只在发放时返回一次，库内只有 sha256 与前 8 位展示前缀。
+-- 额度按 token_id 记账：同 business 的两枚令牌互不影响。
+CREATE TABLE IF NOT EXISTS tokens (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                  TEXT    NOT NULL,
+    key_prefix            TEXT    NOT NULL,       -- 明文的前 8 位，仅用于展示
+    key_hash              TEXT    NOT NULL UNIQUE,-- sha256(明文)
+    scopes                TEXT    NOT NULL,       -- JSON 数组，short/file/stream 的子集
+    business              TEXT    NOT NULL,       -- 业务绑定，例如「采数盒语音」
+    monthly_limit         INTEGER,                -- 令牌级月度上限（次）；NULL = 不限
+    max_concurrent_stream INTEGER NOT NULL DEFAULT 1,
+    enabled               INTEGER NOT NULL DEFAULT 1,
+    created_at            INTEGER NOT NULL,
+    last_used_at          INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_business ON tokens (business);
+
+CREATE TABLE IF NOT EXISTS token_usage (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_id      INTEGER NOT NULL,
+    capability    TEXT    NOT NULL,              -- short | file | stream
+    billing_month TEXT    NOT NULL,              -- YYYY-MM
+    amount        REAL    NOT NULL,              -- 成功调用记 1 次
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_token_month
+    ON token_usage (token_id, billing_month);
 """
 
 
@@ -266,3 +295,186 @@ class Store:
         with self._lock, self._connect() as conn:
             cur = conn.execute("UPDATE api_keys SET enabled = 0 WHERE name = ?", (name,))
             return cur.rowcount > 0
+
+    def all_key_hashes(self) -> list[str]:
+        """全部旧式 API Key 哈希（含已停用）。管理面用来识别 agent 凭证。"""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key_hash FROM api_keys").fetchall()
+        return [str(r["key_hash"]) for r in rows]
+
+    # -- 调用方令牌 --------------------------------------------------------
+    def insert_token(
+        self,
+        *,
+        name: str,
+        key_prefix: str,
+        key_hash: str,
+        scopes_json: str,
+        business: str,
+        monthly_limit: int | None,
+        max_concurrent_stream: int,
+        enabled: bool = True,
+        created_at: int | None = None,
+    ) -> int:
+        now = int(created_at if created_at is not None else time.time())
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO tokens"
+                " (name, key_prefix, key_hash, scopes, business, monthly_limit,"
+                "  max_concurrent_stream, enabled, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    name,
+                    key_prefix,
+                    key_hash,
+                    scopes_json,
+                    business,
+                    monthly_limit,
+                    int(max_concurrent_stream),
+                    1 if enabled else 0,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def token_auth_rows(self) -> list[dict[str, Any]]:
+        """鉴权扫描用。含 key_hash，调用方不得把这一列写进响应。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
+                " max_concurrent_stream, enabled, created_at, last_used_at"
+                " FROM tokens ORDER BY id"
+            ).fetchall()
+        return [self._token_row(r) for r in rows]
+
+    def get_token(self, token_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
+                " max_concurrent_stream, enabled, created_at, last_used_at"
+                " FROM tokens WHERE id = ?",
+                (int(token_id),),
+            ).fetchone()
+        return self._token_row(row) if row else None
+
+    def find_tokens_by_name(self, name: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
+                " max_concurrent_stream, enabled, created_at, last_used_at"
+                " FROM tokens WHERE name = ? ORDER BY id",
+                (name,),
+            ).fetchall()
+        return [self._token_row(r) for r in rows]
+
+    def update_token(self, token_id: int, fields: dict[str, Any]) -> bool:
+        """只允许改 scopes / monthly_limit / max_concurrent_stream / enabled。"""
+        allowed = ("scopes", "monthly_limit", "max_concurrent_stream", "enabled")
+        sets: list[str] = []
+        values: list[Any] = []
+        for key in allowed:
+            if key not in fields:
+                continue
+            sets.append(f"{key} = ?")
+            values.append(fields[key])
+        if not sets:
+            return False
+        values.append(int(token_id))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE tokens SET {', '.join(sets)} WHERE id = ?",
+                values,
+            )
+            return cur.rowcount > 0
+
+    def replace_token_secret(
+        self,
+        token_id: int,
+        *,
+        key_prefix: str,
+        key_hash: str,
+        scopes_json: str,
+        business: str,
+        max_concurrent_stream: int,
+    ) -> None:
+        """引导 key 轮换时原位替换哈希。明文不进这个函数的落库字段。"""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE tokens SET key_prefix = ?, key_hash = ?, scopes = ?, business = ?,"
+                " monthly_limit = NULL, max_concurrent_stream = ?, enabled = 1 WHERE id = ?",
+                (key_prefix, key_hash, scopes_json, business, int(max_concurrent_stream), int(token_id)),
+            )
+
+    def delete_token(self, token_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM tokens WHERE id = ?", (int(token_id),))
+            return cur.rowcount > 0
+
+    def disable_tokens_by_name(self, name: str) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE tokens SET enabled = 0 WHERE name = ?", (name,))
+            return int(cur.rowcount)
+
+    def token_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM tokens").fetchone()
+        return int(row["n"]) if row else 0
+
+    def touch_tokens(self, items: list[tuple[int, int]]) -> None:
+        """批量写 last_used_at。items 是 (token_id, unix_ts)。单连接、单事务。"""
+        if not items:
+            return
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "UPDATE tokens SET last_used_at = ? WHERE id = ?",
+                [(int(ts), int(token_id)) for token_id, ts in items],
+            )
+
+    def add_token_usage(self, token_id: int, capability: str, billing_month: str, amount: float = 1.0) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO token_usage (token_id, capability, billing_month, amount, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (int(token_id), capability, billing_month, float(amount), int(time.time())),
+            )
+
+    def token_used(self, token_id: int, billing_month: str) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM token_usage"
+                " WHERE token_id = ? AND billing_month = ?",
+                (int(token_id), billing_month),
+            ).fetchone()
+        return float(row["total"]) if row else 0.0
+
+    def token_usage_by_token(self, billing_month: str) -> dict[int, float]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT token_id, COALESCE(SUM(amount), 0) AS total FROM token_usage"
+                " WHERE billing_month = ? GROUP BY token_id",
+                (billing_month,),
+            ).fetchall()
+        return {int(r["token_id"]): float(r["total"]) for r in rows}
+
+    def checkpoint(self) -> None:
+        """把 WAL 收进主库，便于测试直接 grep 数据库文件。"""
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    @staticmethod
+    def _token_row(row: sqlite3.Row) -> dict[str, Any]:
+        scopes = json.loads(row["scopes"]) if row["scopes"] else []
+        limit = row["monthly_limit"]
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "key_prefix": str(row["key_prefix"]),
+            "key_hash": str(row["key_hash"]),
+            "scopes": list(scopes),
+            "business": str(row["business"]),
+            "monthly_limit": None if limit is None else int(limit),
+            "max_concurrent_stream": int(row["max_concurrent_stream"]),
+            "enabled": bool(row["enabled"]),
+            "created_at": int(row["created_at"]),
+            "last_used_at": None if row["last_used_at"] is None else int(row["last_used_at"]),
+        }

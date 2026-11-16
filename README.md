@@ -96,6 +96,40 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 明文只在 `create` 时打印一次。生成用 `secrets.token_urlsafe`，存储用 `hashlib.sha256`，比对用 `hmac.compare_digest`。
 
+## 令牌与管理面
+
+调用方令牌是额度的记账主体，三件事分开校验：
+
+1. `scopes` 决定能用 `short` / `file` / `stream` 里的哪些能力。不够就 `SCOPE_DENIED`。
+2. `business` 是业务名称，用来归类和展示。同名业务下的两枚令牌各记各的账。
+3. `monthly_limit` 是这枚令牌本月成功次数上限，空值表示不限。用尽返回 `QUOTA_EXCEEDED`，正文带已用、剩余和重置日。这个拒绝发生在选厂商之前，不会触发账号池 failover。`max_concurrent_stream` 是实时并发上限，超出返回 `CONCURRENT_LIMIT`，不排队。
+
+停用中的令牌返回 `TOKEN_DISABLED`。吊销会删掉记录，已持有的明文不能再开新连接。
+
+格式：`asr_<live|test>_<secrets.token_urlsafe(32)>`。环境段看 `ASR_GATEWAY_TOKEN_ENV`，默认 `live`。库里只存 sha256 和明文的前 8 位。比对先做 sha256，再用 `hmac.compare_digest`。把哈希本身当作 Key 提交不会通过。
+
+`ASR_GATEWAY_API_KEY` 仍可作为引导值。启动时把它同步成名为 `env-bootstrap` 的全能力、不限额令牌，数据面只认 `tokens` 表。
+
+管理面和数据面分开。`ADMIN_TOKEN` 来自环境变量；没配则首次启动生成 `secrets/admin_token`（权限 600）。请求头是 `Authorization: Bearer`。agent 令牌访问任何 `/admin/api/*` 返回 403，没有管理令牌返回 401。
+
+```bash
+curl -s -X POST http://127.0.0.1:8720/admin/api/tokens \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"box","business":"采数盒语音","scopes":["short"],"monthly_limit":100,"max_concurrent_stream":1}'
+
+curl -s http://127.0.0.1:8720/admin/api/tokens \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+发放响应里的 `token` 字段只出现这一次。列表只回 `key_prefix`。
+
+`PATCH /admin/api/tokens/<id>` 改 `scopes`、`monthly_limit`、`max_concurrent_stream`、`enabled`。`DELETE` 吊销。
+
+控制台：浏览器打开 `http://127.0.0.1:8720/` 或 `/web`。页面是单文件，原生 JS。首次把管理令牌存在本机 `localStorage`，之后请求都带它。三块是令牌、用量（`GET /usage`）、状态（`GET /health`）。
+
+`last_used_at` 在鉴权成功后由后台线程批量写入，不放在音频转发循环里。
+
 ## 账号池、路由、额度
 
 `providers.yaml` 里每一条是一个账号实例，不是一种厂商。同一个 `type: tencent` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。
@@ -128,7 +162,7 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 {"error": {"code": "QUOTA_EXCEEDED", "message": "……", "details": {}}}
 ```
 
-`code` 至少包括 `QUOTA_EXCEEDED`、`PROVIDER_UNAVAILABLE`、`PROVIDER_TIMEOUT`、`AUDIO_TOO_LONG`、`UNAUTHORIZED`。
+`code` 至少包括 `QUOTA_EXCEEDED`、`PROVIDER_UNAVAILABLE`、`PROVIDER_TIMEOUT`、`AUDIO_TOO_LONG`、`UNAUTHORIZED`、`SCOPE_DENIED`、`TOKEN_DISABLED`、`CONCURRENT_LIMIT`。
 
 短音频（超过 60 秒直接 `AUDIO_TOO_LONG`，不会把文件发给厂商）：
 

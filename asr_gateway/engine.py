@@ -19,6 +19,7 @@ from .quota import QuotaManager
 from .reconcile import Reconciler
 from .router import Router
 from .service import ASRService
+from .tokens import Permit, TokenService, legacy_key_matches, resolve_admin_token
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class Engine:
         config_path: str | Path | None = None,
         db_path: str | Path | None = None,
         env: dict[str, str] | None = None,
+        admin_token_path: str | Path | None = None,
     ) -> None:
         if env is None:
             load_dotenv(Path(".env"))
@@ -39,6 +41,8 @@ class Engine:
         pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
         self.store = Store(db_path or pool.settings.database_path)
         self.store.init_schema()
+        self.tokens = TokenService(self.store)
+        self.admin_token = resolve_admin_token(admin_token_path or Path("secrets") / "admin_token")
         self.quota = QuotaManager(self.store, self.config)
         self.registry = ProviderRegistry()
         self.registry.sync(list(pool.providers), pool.settings)  # 构造适配器（密钥缺失已在校验阶段拦截）
@@ -59,13 +63,19 @@ class Engine:
         if not raw:
             return
         self.store.add_api_key("env-bootstrap", hash_api_key(raw))
+        # 数据面只认 tokens。引导 key 同步成全能力、不限额的一枚令牌，旧测试与首次部署才能继续调用。
+        self.tokens.sync_bootstrap(raw)
         logger.info("已从环境变量 %s 引导网关 API Key（库内只存 sha256）", ENV_API_KEY)
 
     def has_api_keys(self) -> bool:
         return bool(self.store.enabled_key_hashes())
 
     def authorize(self, raw_key: str | None) -> bool:
-        """校验调用方 API Key。库内没有任何 key 时**默认拒绝**（不是默认放行）。"""
+        """校验旧式 api_keys。库内没有任何 key 时**默认拒绝**（不是默认放行）。
+
+        数据面三个调用接口不走这里，走 ``authorize_call``（tokens 表）。
+        这里留给 CLI / 既有单测，避免引导 key 的哈希语义被改掉。
+        """
         pairs = self.store.enabled_key_hashes()
         if not pairs:
             return False
@@ -79,6 +89,22 @@ class Engine:
                 self.store.touch_api_key(key_id)
                 break
         return True
+
+    def authorize_call(self, raw_key: str | None, capability: str | None) -> Permit:
+        """数据面鉴权。capability 为 short / file / stream；None 表示只读用量。"""
+        return self.tokens.authorize(raw_key, capability)
+
+    def credential_exists(self, raw_key: str | None) -> bool:
+        """令牌是否在库里（含已停用）。WS 用它决定是立刻 401，还是等 start 帧后再判策略。"""
+        return self.tokens.match(raw_key) is not None
+
+    def is_agent_credential(self, raw_key: str | None) -> bool:
+        """这把明文是不是 agent 侧凭证（令牌或旧式 key）。管理面一律 403。"""
+        if not raw_key:
+            return False
+        if self.tokens.match(raw_key) is not None:
+            return True
+        return legacy_key_matches(self.store, raw_key)
 
     # ------------------------------------------------------------------ #
     # 配置热重载
@@ -106,6 +132,7 @@ class Engine:
         return self.config.snapshot()
 
     async def aclose(self) -> None:
+        self.tokens.close()
         await self.reconciler.stop()
         await self.registry.aclose()
 
@@ -137,6 +164,7 @@ class Engine:
             },
             "providers": providers,
             "api_keys_configured": self.has_api_keys(),
+            "tokens_configured": self.tokens.has_tokens(),
             "usage_policy": pool.settings.on_quota_exhausted,
             "network": network_isolation_report(),
             "reconcile": {
