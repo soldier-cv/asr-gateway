@@ -13,7 +13,7 @@ import pytest
 
 from asr_gateway.errors import ErrorCode, QuotaExceeded, RemoteQuotaExhausted
 from asr_gateway.quota import current_billing_month, next_reset_date
-from support import FAKES, build_engine, make_wav, run, tenant_provider
+from support import FAKES, behavior, build_engine, make_wav, run, tenant_provider
 
 SHORT_ONLY = ("short",)
 ONE_SHORT = {"short": {"monthly": 1, "unit": "count"}}
@@ -155,3 +155,42 @@ def test_strict_policy_raises_instead_of_failing_over(tmp_path):
     assert error.details["policy"] == "strict"
     assert "strict" in error.message
     assert FAKES["tencent-acc2"].calls == 0, "strict 策略下绝不允许偷偷切到别的账号"
+
+
+def test_reconcile_raises_high_water_and_never_gives_quota_back(tmp_path):
+    """GetUsageByDate 的 mock：远端更高则抬高准入；随后较小的远端值不得把额度还回来。"""
+    engine = build_engine(
+        tmp_path,
+        providers=[
+            tenant_provider(
+                "tencent-acc1",
+                capabilities=("stream", "file"),
+                quota={
+                    "stream": {"monthly": 1, "unit": "hour"},
+                    "file": {"monthly": 1, "unit": "hour"},
+                },
+            )
+        ],
+        settings={"reconcile": {"enabled": True}},
+    )
+    month = current_billing_month()
+    engine.store.record_usage(
+        provider="tencent-acc1", biz="stream", billing_month=month, unit="second", amount=10
+    )
+    behavior("tencent-acc1", remote_usage={"stream": 100.0, "file": None})
+
+    first = run(engine.reconciler.run_once(day="2026-11-16"))
+    stream_row = next(row for row in first["results"] if row["biz"] == "stream")
+    assert stream_row["remote_biz"] == "asr_rt"
+    assert stream_row["local_would_be_lower"] is True
+    assert engine.quota.usage_base("tencent-acc1", "stream", month) == 100.0
+    file_row = next(row for row in first["results"] if row["biz"] == "file")
+    assert file_row.get("skipped")
+
+    behavior("tencent-acc1", remote_usage={"stream": 40.0})
+    second = run(engine.reconciler.run_once(day="2026-11-16"))
+    stream_again = next(row for row in second["results"] if row["biz"] == "stream")
+    assert stream_again["local_would_be_lower"] is False
+    assert engine.quota.usage_base("tencent-acc1", "stream", month) == 100.0
+    stored = engine.store.get_calibration("tencent-acc1", "stream", month)
+    assert stored["amount"] == 100.0

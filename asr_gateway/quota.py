@@ -231,17 +231,25 @@ class QuotaManager:
     def apply_calibration(
         self, *, provider: str, biz: str, amount_base: float, unit: str, source: str, month: str | None = None
     ) -> bool:
-        """写入远端对账值。只有「远端 > 本地」时才真正改变准入结果（保守）。"""
+        """写入远端对账值。只升不降：不得低于本地流水，也不得低于已有对账高水位。
+
+        厂商账单会回摆（延迟、修订）。若用较小的新值覆盖较大的旧值，已经拒绝过的额度会重新放行。
+        """
         month = month or current_billing_month()
         local = self.store.usage_for(provider, biz, month)
-        if amount_base <= local:
+        previous = self.store.get_calibration(provider, biz, month)
+        previous_amount = float(previous["amount"]) if previous else 0.0
+        high_water = max(local, previous_amount)
+        if amount_base <= high_water:
             logger.debug(
-                "对账值不高于本地计量，跳过校准：%s/%s local=%s remote=%s", provider, biz, local, amount_base
+                "对账值不高于已有高水位，跳过校准：%s/%s high_water=%s remote=%s",
+                provider, biz, high_water, amount_base,
             )
+            return False
         self.store.set_calibration(
             provider=provider, biz=biz, billing_month=month, unit=unit, amount=amount_base, source=source
         )
-        return amount_base > local
+        return True
 
 
 def quota_exceeded_message(pool_specs: list[tuple[ProviderSpec, Remaining]], *, biz: str) -> str:

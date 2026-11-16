@@ -177,6 +177,8 @@ class FakeBehavior:
     stream_start_error: BaseException | None = None
     stream_final_text: str = ""
     last_audio: AudioInput | None = None
+    # 假的远端对账值：biz -> 基准单位用量。缺省表示该业务不提供远端数据。
+    remote_usage: dict[str, float | None] = field(default_factory=dict)
 
     def next_failure(self) -> BaseException | None:
         return self.failures.pop(0) if self.failures else None
@@ -242,7 +244,9 @@ class FakeProvider(ASRProvider):
         return FakeStreamSession(self.name, self.behavior, config)
 
     async def fetch_remote_usage(self, biz: str, *, remote_biz: str, day: str) -> float | None:
-        return None
+        if biz not in self.behavior.remote_usage:
+            return None
+        return self.behavior.remote_usage[biz]
 
 
 def fake_builder(spec: ProviderSpec, settings: Settings) -> ASRProvider:
