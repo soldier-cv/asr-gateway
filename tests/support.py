@@ -179,6 +179,8 @@ class FakeBehavior:
     last_audio: AudioInput | None = None
     # 假的远端对账值：biz -> 基准单位用量。缺省表示该业务不提供远端数据。
     remote_usage: dict[str, float | None] = field(default_factory=dict)
+    # (entered, release) 两个 asyncio.Event。start() 会先 set entered，再等待 release。
+    stream_start_gate: tuple[Any, Any] | None = None
 
     def next_failure(self) -> BaseException | None:
         return self.failures.pop(0) if self.failures else None
@@ -272,6 +274,17 @@ class FakeStreamSession(StreamSession):
         if self._fake.stream_start_error is not None:
             raise self._fake.stream_start_error
         self.started = True
+        gate = self._fake.stream_start_gate
+        if gate is not None:
+            entered, release = gate
+            entered.set()
+            waiter = release.wait
+            # asyncio.Event 必须在服务端循环里等。threading.Event 用线程等，
+            # 否则会卡住唯一的事件循环，第二条连接进不来。
+            if asyncio.iscoroutinefunction(waiter):
+                await waiter()
+            else:
+                await asyncio.to_thread(waiter, 8.0)
         self._wake.set()
 
     async def send_audio(self, chunk: bytes) -> None:
@@ -379,6 +392,7 @@ def build_engine(
     settings: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
     config_name: str = "providers.yaml",
+    admin_token_path: Path | None = None,
 ) -> Engine:
     """按临时配置装配一个完整 Engine（假适配器 + 临时 sqlite）。"""
     settings = dict(settings or {})
@@ -388,6 +402,7 @@ def build_engine(
         config_path=cfg,
         db_path=tmp_path / f"{cfg.stem}-usage.db",
         env=dict(FAKE_ENV if env is None else env),
+        admin_token_path=admin_token_path,
     )
 
 
