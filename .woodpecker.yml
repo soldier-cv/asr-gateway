@@ -86,6 +86,7 @@ steps:
     image: docker:26
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/deploy/asr-gateway:/opt/deploy/asr-gateway
     commands:
       - |
         set -eu
