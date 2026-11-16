@@ -1,0 +1,370 @@
+"""服务编排层：把「网关 API 语义」翻译成「能力调用 + 额度护栏 + 路由」。
+
+三个能力入口：
+    * short：同步短音频，先做 ≤60s 硬护栏（AUDIO_TOO_LONG），再路由；
+    * file ：长音频，网关内部轮询厂商任务，对外仍是一次同步等待（带超时）；
+    * stream：实时 WS，客户端协议见 README「实时识别（WS）客户端协议」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any
+
+from fastapi import WebSocket
+
+from .audio import AudioInfo, probe
+from .config import ConfigManager, Settings
+from .errors import (
+    AudioTooLong,
+    BadRequest,
+    ErrorCode,
+    GatewayError,
+    ProviderError,
+    ProviderTimeout,
+    ProviderUnavailable,
+    QuotaExceeded,
+)
+from .providers.base import AudioInput, StreamConfig, StreamEventType
+from .quota import QuotaManager
+from .router import Router
+
+logger = logging.getLogger(__name__)
+
+_MB = 1024 * 1024
+
+
+class ASRService:
+    def __init__(self, config: ConfigManager, quota: QuotaManager, router: Router) -> None:
+        self.config = config
+        self.quota = quota
+        self.router = router
+
+    @property
+    def settings(self) -> Settings:
+        return self.config.snapshot().settings
+
+    # ------------------------------------------------------------------ #
+    # short
+    # ------------------------------------------------------------------ #
+    async def transcribe_short(
+        self,
+        *,
+        data: bytes,
+        filename: str | None = None,
+        content_type: str | None = None,
+        language: str | None = None,
+        declared_format: str | None = None,
+        sample_rate: int | None = None,
+    ) -> dict[str, Any]:
+        settings = self.settings
+        self._check_size(data, settings)
+        info = probe(
+            data,
+            filename=filename,
+            content_type=content_type,
+            declared_format=declared_format,
+            sample_rate=sample_rate,
+        )
+        self._enforce_short_limit(info, settings)
+        audio = AudioInput(
+            data=data,
+            format=info.format,
+            sample_rate=sample_rate or info.sample_rate,
+            channels=info.channels or 1,
+            language=language,
+            duration_seconds=info.seconds,
+            content_type=content_type,
+            filename=filename,
+        )
+        outcome = await self.router.execute(
+            "short",
+            lambda provider: provider.transcribe_short(audio),
+            estimate_base=info.seconds if info.exact else 0.0,
+        )
+        payload = outcome.result.as_dict()
+        payload["attempts"] = [a.as_dict() for a in outcome.attempts]
+        payload["audio"] = info.as_dict()
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # file
+    # ------------------------------------------------------------------ #
+    async def transcribe_file(
+        self,
+        *,
+        data: bytes | None = None,
+        url: str | None = None,
+        filename: str | None = None,
+        content_type: str | None = None,
+        language: str | None = None,
+        declared_format: str | None = None,
+    ) -> dict[str, Any]:
+        settings = self.settings
+        if not data and not url:
+            raise BadRequest("必须提供音频文件（multipart file）或音频 URL（url 字段）")
+        info: AudioInfo | None = None
+        fmt = declared_format or "wav"
+        if data:
+            self._check_size(data, settings)
+            info = probe(data, filename=filename, content_type=content_type, declared_format=declared_format)
+            fmt = info.format
+        audio = AudioInput(
+            data=data,
+            url=url,
+            format=fmt,
+            language=language,
+            duration_seconds=info.seconds if info else None,
+            content_type=content_type,
+            filename=filename,
+        )
+        outcome = await self.router.execute(
+            "file",
+            lambda provider: provider.transcribe_file(audio, timeout=settings.file_timeout_seconds),
+            estimate_base=(info.seconds if info else 0.0),
+        )
+        payload = outcome.result.as_dict()
+        payload["attempts"] = [a.as_dict() for a in outcome.attempts]
+        if info:
+            payload["audio"] = info.as_dict()
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # stream
+    # ------------------------------------------------------------------ #
+    async def stream(self, websocket: WebSocket) -> None:
+        """客户端 WS 会话：握手 → 选账号 → 双向转发 → 计量。"""
+        settings = self.settings
+        try:
+            handshake = await self._read_handshake(websocket, settings)
+        except GatewayError as exc:
+            await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+            await self._safe_close(websocket)
+            return
+
+        config = StreamConfig(
+            audio_format=handshake.get("format", "pcm"),
+            sample_rate=int(handshake.get("sample_rate", 16000) or 16000),
+            channels=int(handshake.get("channels", 1) or 1),
+            bits=int(handshake.get("bits", 16) or 16),
+            language=handshake.get("language"),
+        )
+        pool = self.config.snapshot()
+        eligible, exhausted, _ = self.router.candidates("stream")
+        if not eligible:
+            error = (
+                QuotaExceeded(
+                    "实时识别：账号池内没有可用额度",
+                    details={"biz": "stream"},
+                )
+                if exhausted
+                else ProviderUnavailable("实时识别：账号池内没有支持 stream 能力的账号")
+            )
+            await self._safe_send(websocket, {"type": "error", "error": error.to_dict()["error"]})
+            await self._safe_close(websocket)
+            return
+
+        reasons: list[str] = []
+        for spec, _rem in eligible:
+            provider = self.router.registry.get(spec, pool.settings)
+            session = provider.open_stream(config)
+            reservation = await self.quota.reserve(spec, "stream", estimate_base=1.0)
+            if reservation is None:
+                reasons.append(f"{spec.name}: 额度预占失败")
+                continue
+            try:
+                await session.start()
+            except ProviderError as exc:
+                await self.quota.release(reservation)
+                reasons.append(f"{spec.name}: {exc.message}")
+                logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
+                await session.close()
+                continue
+            # 连接已建立：告知客户端由谁提供服务
+            await self._safe_send(
+                websocket, {"type": "ready", "provider": spec.name, "provider_type": spec.type}
+            )
+            try:
+                text = await self._pump(websocket, session, settings)
+            except ProviderError as exc:
+                await session.close()
+                await self.quota.release(reservation)
+                await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+                await self._safe_close(websocket)
+                return
+            finally:
+                await session.close()
+            seconds = max(0.0, float(getattr(session, "audio_seconds", 0.0)))
+            await self.quota.commit(reservation, actual_base=seconds, duration_seconds=seconds)
+            await self._safe_send(
+                websocket,
+                {
+                    "type": "final",
+                    "text": text,
+                    "provider": spec.name,
+                    "duration_seconds": round(seconds, 3),
+                },
+            )
+            await self._safe_close(websocket)
+            return
+
+        error = ProviderUnavailable(
+            "实时识别：账号池内所有账号连接失败：\n" + "\n".join(f"- {r}" for r in reasons),
+            details={"biz": "stream", "attempts": reasons},
+        )
+        await self._safe_send(websocket, {"type": "error", "error": error.to_dict()["error"]})
+        await self._safe_close(websocket)
+
+    async def _read_handshake(self, websocket: WebSocket, settings: Settings) -> dict[str, Any]:
+        try:
+            message = await asyncio.wait_for(
+                websocket.receive(), timeout=max(5.0, settings.stream_idle_timeout_seconds)
+            )
+        except asyncio.TimeoutError as exc:
+            raise ProviderTimeout("实时识别：等待 start 控制帧超时") from exc
+        if message.get("type") == "websocket.disconnect":
+            raise BadRequest("客户端在发送 start 帧前断开")
+        raw = message.get("text")
+        if not raw:
+            raise BadRequest('第一帧必须是 JSON 控制帧：{"type":"start", ...}')
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BadRequest("start 帧不是合法 JSON") from exc
+        if payload.get("type") != "start":
+            raise BadRequest('第一帧必须是 {"type":"start"}')
+        return payload
+
+    async def _pump(self, websocket: WebSocket, session: Any, settings: Settings) -> str:
+        """双向转发。返回最终文本。
+
+        并发语义：
+          * 上游（客户端→厂商）结束 = 客户端发 {"type":"end"}，此时通知厂商收尾；
+          * 下游（厂商→客户端）收到 final 即结束；
+          * 任一侧异常：取消另一侧并抛给上层（由上层决定报错）。
+        """
+        segments: list[str] = []
+        last_partial = {"text": ""}
+
+        async def upstream() -> None:
+            while True:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    return
+                chunk = message.get("bytes")
+                if chunk:
+                    await session.send_audio(chunk)
+                    continue
+                raw = message.get("text")
+                if not raw:
+                    continue
+                try:
+                    payload = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                kind = payload.get("type")
+                if kind == "end":
+                    await session.finish()
+                    return
+                if kind == "cancel":
+                    return
+
+        async def downstream() -> None:
+            while True:
+                event = await session.receive()
+                if event is None:
+                    return
+                if event.type == StreamEventType.SEGMENT and event.text:
+                    segments.append(event.text)
+                elif event.type == StreamEventType.PARTIAL and event.text:
+                    last_partial["text"] = event.text
+                await self._safe_send(websocket, event.as_dict())
+                if event.finished:
+                    return
+
+        up = asyncio.create_task(upstream(), name="asr-ws-upstream")
+        down = asyncio.create_task(downstream(), name="asr-ws-downstream")
+        try:
+            done, _pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+            if down not in done:
+                # 客户端已结束（或断开），给厂商一点时间把 final 吐出来
+                try:
+                    await asyncio.wait_for(down, timeout=max(10.0, settings.stream_idle_timeout_seconds))
+                except asyncio.TimeoutError:
+                    logger.warning("实时识别：等待厂商 final 超时，按已收到结果收尾")
+                    down.cancel()
+            for task in (up, down):
+                if not task.done():
+                    task.cancel()
+            # 传播异常（若是厂商错误，交给上层翻译）
+            for task in (up, down):
+                if task.done() and not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            for task in (up, down):
+                if not task.done():
+                    task.cancel()
+        if segments:
+            return "".join(segments)
+        return last_partial["text"]
+
+    # ------------------------------------------------------------------ #
+    # 工具
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _check_size(data: bytes, settings: Settings) -> None:
+        limit = int(settings.max_upload_mb * _MB)
+        if limit > 0 and len(data) > limit:
+            raise BadRequest(
+                f"音频过大：{len(data) / _MB:.1f}MB 超过上限 {settings.max_upload_mb:.0f}MB",
+                details={"size_bytes": len(data), "max_mb": settings.max_upload_mb},
+            )
+
+    @staticmethod
+    def _enforce_short_limit(info: AudioInfo, settings: Settings) -> None:
+        limit = settings.short_max_seconds
+        if info.seconds > limit:
+            raise AudioTooLong(
+                f"短音频通道仅支持 ≤{limit:.0f} 秒音频（本次约 {info.seconds:.1f} 秒"
+                f"{'' if info.exact else '，估计值'}）。请改用 POST /v1/asr/file 走长音频异步识别通道。",
+                details={
+                    "duration_seconds": round(info.seconds, 3),
+                    "limit_seconds": limit,
+                    "exact": info.exact,
+                    "suggest": "POST /v1/asr/file",
+                },
+            )
+
+    @staticmethod
+    async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
+        try:
+            await websocket.send_json(payload)
+        except Exception:  # noqa: BLE001 - 客户端可能已断开
+            pass
+
+    @staticmethod
+    async def _safe_close(websocket: WebSocket) -> None:
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------ #
+    # 报表
+    # ------------------------------------------------------------------ #
+    def usage_report(self) -> dict[str, Any]:
+        report = self.quota.report()
+        pool = self.config.snapshot()
+        report["config"] = {
+            "source": str(pool.source_path),
+            "revision": pool.revision,
+            "loaded_at": int(pool.loaded_at),
+            "provider_count": len(pool.providers),
+        }
+        report["reconciled_at"] = int(time.time())
+        return report

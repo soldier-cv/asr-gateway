@@ -1,0 +1,267 @@
+# asr-gateway
+
+独立的多厂商 ASR 网关。调用方只认一个地址、一个 `X-API-Key`。用哪家厂商、哪个账号，由服务端 `providers.yaml` 决定，改配置热生效。
+
+默认监听 `0.0.0.0:8720`。当前账号池是腾讯云免费额度（可配多个账号）加本地自建 ASR（`127.0.0.1:8710`，SenseVoice）兜底。
+
+## 设计说明
+
+网关要存在，是因为调用方不该绑在某一家的 SDK、签名和计费口径上。它只做三件事：
+
+1. **厂商无关契约**：对外只有 `short` / `file` / `stream` 三种能力。厂商差异留在适配器里。
+2. **额度护栏**：免费额度用尽就拒绝或切换池内下一家，绝不静默变成付费调用。
+3. **协议转换**：把腾讯的一句话识别、录音文件任务轮询、实时 WebSocket，以及本地 8710 的 HTTP/WS，收成上面这一套契约。
+
+### 为什么额度护栏默认拒绝
+
+免费额度是硬上限，不是建议值。判断必须发生在请求发出去之前：请求一旦到达厂商，费用和额度都已经发生，网关再报错也追不回来。
+
+所以默认策略是 **先预占、再调用、失败释放**。没有配额度的能力直接视为不可用（配置阶段就拒绝「隐式无限量」）。账号池全部用尽时返回 `QUOTA_EXCEEDED`，正文写明已用、总额度、重置日期和建议。只有配置里把某个业务改成 `strict` 时，才是「首选账号用尽即报错、不自动切换」。默认是 `failover`（用户定案的方案 A）。
+
+本地自建 ASR 是唯一的无限量成员，而且必须在配置里写 `unlimited: true`，priority 放在最后。它不是「云额度用尽后偷偷打开的付费通道」。
+
+### 为什么本地计量为主、远端对账为辅
+
+厂商的用量接口有分钟到小时级延迟。拿它做实时准入，额度一定会超。网关自己把每次调用记进 sqlite（账号 × 业务 × 自然月），调用前用这笔账做准入。
+
+每天最多一次 `GetUsageByDate`（`BizNameList = [asr_rt, asr_rec]`）只用来校准。校准取 `max(本地, 远端)`：远端更大就补上漏记（进程崩溃、有人绕过网关直连），远端更小也不把已经记上的用量减回去。一句话识别没有对应的腾讯统计项，只走本地计量。
+
+### 为什么按能力抽象，不按厂商抽象
+
+调用方要的是「60 秒内的同步识别」或「一条实时流」，不是「腾讯的某个 Action」。厂商缺哪种能力，路由就跳过它，不拿另一种能力硬凑。因此新增一家厂商只是新增一个适配器，不用改调用方，也不用改路由器。
+
+`TTSProvider` 本期只定义接口，`synthesize` / `synthesize_stream` / `list_voices` 都是 `NotImplementedError`。TTS 和 ASR 是同一套「契约 + 额度」模式，接口先钉住，避免以后为了接 TTS 去改 ASR 的调用方。
+
+## 架构
+
+```
+调用方 (HTTP / WS / MCP)
+        │  X-API-Key（库内只存 sha256，比对用 hmac.compare_digest）
+        ▼
+   ASRService          时长护栏、WS 会话、统一错误体
+        │
+   Router              能力过滤 → 额度过滤 → priority / weight → failover
+        │
+   QuotaManager        预占 / 提交 / 释放，sqlite 流水，自然月
+        │
+   Provider            tencent（官方 SDK + 文档中的 WS 签名）
+                       local（8710 的 HTTP 与 WS）
+```
+
+对外网络客户端只从 `asr_gateway/net.py` 创建。本机有全局 `HTTP(S)_PROXY`，腾讯请求走代理会被错误码 6001 拒绝，音频和密钥也会经过第三方出口。所以 httpx 使用 `trust_env=False`，websockets 显式 `proxy=None`，腾讯 SDK 在一处打补丁：`_get_proxy_from_env` 恒为 `None`，`requests` session `trust_env=False`。连 `127.0.0.1` 也走这套直连，避免回环被代理拐走。
+
+## 快速开始
+
+```bash
+cd /opt/code/asr-gateway
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，填入腾讯云密钥和网关 API Key
+
+.venv/bin/uvicorn asr_gateway.app:app --host 0.0.0.0 --port 8720
+```
+
+缺密钥或 `providers.yaml` 不合法时，进程在启动阶段失败，不会带着半截配置对外服务。
+
+```bash
+curl -s http://127.0.0.1:8720/health
+curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
+```
+
+## 环境变量
+
+真实密钥放 `.env` 或进程环境，不进 git。`.env.example` 只有占位符。`load_dotenv` 默认不覆盖已经存在的环境变量。
+
+| 变量 | 作用 |
+| --- | --- |
+| `ASR_GATEWAY_API_KEY` | 启动时引导一把网关 Key（落库仍是 sha256）。正式环境更建议用下面的 CLI |
+| `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY` / `TENCENT_APP_ID` | `secrets: env` 的账号 |
+| `TENCENT_2_SECRET_ID` 等 | `secrets: env:TENCENT_2` 的账号，前缀后加 `_SECRET_ID` / `_SECRET_KEY` / `_APP_ID` |
+| `ASR_GATEWAY_CONFIG` | 配置文件路径，默认 `./providers.yaml` |
+
+多账号二选一：
+
+- 一账号一个文件：`secrets: secrets/tencent-acc2.env`（从 `secrets/*.env.example` 复制，`chmod 600`）。`secrets/` 下除 `*.example` 外全部被 git 忽略。
+- 环境变量后缀：`secrets: env:TENCENT_2`。
+
+网关自己的 Key：
+
+```bash
+.venv/bin/python -m asr_gateway.apikeys create --name internal
+.venv/bin/python -m asr_gateway.apikeys list
+.venv/bin/python -m asr_gateway.apikeys disable --name internal
+```
+
+明文只在 `create` 时打印一次。生成用 `secrets.token_urlsafe`，存储用 `hashlib.sha256`，比对用 `hmac.compare_digest`。
+
+## 账号池、路由、额度
+
+`providers.yaml` 里每一条是一个账号实例，不是一种厂商。同一个 `type: tencent` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。
+
+路由顺序：
+
+1. 能力过滤。没有 `stream` 的账号不会被拿去接实时流。
+2. 额度过滤。该账号该业务当月剩余必须大于 0。
+3. `priority` 升序。相同优先级按 `weight` 加权随机。
+4. 超时、5xx、429、厂商明确的额度用尽：记下原因，换下一家。
+5. 有额度但全部失败 → `PROVIDER_UNAVAILABLE`。全部没有额度 → `QUOTA_EXCEEDED`。
+
+额度口径（数字在配置里，不写死在代码里）：
+
+| 业务 | 腾讯产品 | 单位 | 重置 |
+| --- | --- | --- | --- |
+| `short` | 一句话识别 | 次/月 | 每月 1 日 |
+| `stream` | 实时语音识别 | 小时/月 | 每月 1 日 |
+| `file` | 录音文件识别 | 小时/月 | 每月 1 日 |
+
+`local` 不支持 `file`。`enabled: false` 可以把某个账号临时移出池子，不必删配置。
+
+热重载：每个请求入口 `stat` 一次配置文件，`(mtime, size)` 变了就重载。`SIGHUP`（`kill -HUP <pid>`）强制重读，即使 mtime 没变。坏配置不会打挂进程：保留上一份可用配置，并把错误记到 `/health` 的 `config.last_error`。
+
+## HTTP API
+
+除 `/health` 外都要 `X-API-Key`。错误体统一为：
+
+```json
+{"error": {"code": "QUOTA_EXCEEDED", "message": "……", "details": {}}}
+```
+
+`code` 至少包括 `QUOTA_EXCEEDED`、`PROVIDER_UNAVAILABLE`、`PROVIDER_TIMEOUT`、`AUDIO_TOO_LONG`、`UNAUTHORIZED`。
+
+短音频（超过 60 秒直接 `AUDIO_TOO_LONG`，不会把文件发给厂商）：
+
+```bash
+curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" \
+  -F "file=@sample.wav" \
+  -F "language=zh" \
+  http://127.0.0.1:8720/v1/asr/transcribe
+```
+
+长音频，multipart 或 JSON URL：
+
+```bash
+curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" \
+  -F "file=@long.wav" \
+  http://127.0.0.1:8720/v1/asr/file
+
+curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/a.wav","language":"zh"}' \
+  http://127.0.0.1:8720/v1/asr/file
+```
+
+成功体包含 `text`、`provider`、`provider_type`、`duration_seconds`、`request_id`、`attempts`。`attempts` 里能看到被跳过的账号和原因。
+
+### GET /usage
+
+```bash
+curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
+```
+
+```json
+{
+  "billing_month": "2026-11",
+  "reset_date": "2026-12-01",
+  "generated_at": 0,
+  "usage_policy": "failover",
+  "usage_policy_by_biz": {"short": "failover"},
+  "providers": [
+    {
+      "name": "tencent-acc1",
+      "type": "tencent",
+      "enabled": true,
+      "priority": 10,
+      "weight": 1,
+      "capabilities": ["file", "short", "stream"],
+      "quotas": {
+        "short": {
+          "unit": "count",
+          "unlimited": false,
+          "limit": 5000,
+          "used": 0,
+          "remaining": 5000,
+          "inflight": 0,
+          "reset_date": "2026-12-01"
+        }
+      }
+    }
+  ],
+  "config": {"source": "providers.yaml", "revision": 1, "loaded_at": 0, "provider_count": 1},
+  "reconciled_at": 0
+}
+```
+
+`stream` / `file` 的 `unit` 是 `hour`，`limit` / `used` / `remaining` 已从内部的秒折算成小时。`unlimited: true` 时 `limit` 和 `remaining` 为 `null`。未发生过调用时各业务 `used` 为 0。
+
+## 实时识别（WS）客户端协议
+
+地址：`WS /v1/asr/stream`。鉴权用请求头 `X-API-Key`，或查询参数 `api_key`。协议与厂商无关，网关负责转成腾讯实时识别或本地 `/asr/stream`。
+
+客户端 → 网关：
+
+1. 第一帧必须是 JSON 文本：`{"type":"start","format":"pcm","sample_rate":16000,"channels":1,"bits":16,"language":"zh"}`。`format` 默认 `pcm`，`sample_rate` 默认 16000，`channels` 默认 1，`bits` 默认 16。
+2. 之后是二进制帧，内容为原始 PCM（16 bit little-endian）。时长 = 字节数 / (sample_rate × channels × bits/8)。
+3. 结束发 `{"type":"end"}`。`{"type":"cancel"}` 直接终止，不再给 `final`。
+
+网关 → 客户端：
+
+| type | 含义 |
+| --- | --- |
+| `ready` | 已选定账号。字段：`provider`、`provider_type` |
+| `partial` | 非稳态文本。字段：`text`、`index` |
+| `segment` | 稳态句子。字段：`text`、`index`，可能有 `start_ms`、`end_ms` |
+| `final` | 会话结束。字段：`text`、`provider`、`duration_seconds` |
+| `error` | `error.code` + `error.message`。缺 Key 是 `UNAUTHORIZED`，首帧不是 `start` 是 `BAD_REQUEST` |
+
+没有 `stream` 能力或额度用尽时，连接会被 accept（否则客户端收不到正文），然后收到 `error` 并关闭。
+
+## MCP
+
+stdio 入口，和 HTTP 共用同一个 `Engine`（同一份额度账、同一套路由）：
+
+```bash
+.venv/bin/python -m asr_gateway.mcp
+```
+
+工具：
+
+- `asr_transcribe(path, language?)`：本地短音频路径，≤60 秒
+- `asr_transcribe_file(path?, url?, language?)`：长音频，本地路径或 URL 二选一
+- `asr_get_usage()`：与 `GET /usage` 相同的报表，外加 `"ok": true`
+
+客户端配置示例（命令里的路径按部署位置改）：
+
+```json
+{
+  "mcpServers": {
+    "asr-gateway": {
+      "command": "/opt/code/asr-gateway/.venv/bin/python",
+      "args": ["-m", "asr_gateway.mcp"],
+      "cwd": "/opt/code/asr-gateway"
+    }
+  }
+}
+```
+
+## 依赖与 YAML
+
+硬依赖：`fastapi`、`uvicorn`、`httpx`、`websockets`、`tencentcloud-sdk-python`、`mcp`、`pytest`。腾讯 HTTP API 只用官方 SDK，不手写 TC3-HMAC-SHA256。实时 WS 的 HMAC-SHA1 签名按腾讯文档 [1093/48982](https://cloud.tencent.com/document/api/1093/48982) 实现，SDK 不覆盖这个通道。
+
+`providers.yaml` 优先用 PyYAML。环境里没有 PyYAML 时退回 `asr_gateway/yamlmini.py`，所以 PyYAML 不是硬依赖。
+
+## 测试
+
+```bash
+.venv/bin/python -m pytest
+```
+
+测试全部使用假适配器或临时进程里的假密钥，不调用真实腾讯云，也不连接现网 `127.0.0.1:8710`。
+
+## 已知限制
+
+- 真实腾讯云识别、真实 `GetUsageByDate` 对账、与现网 8710 的联调不在自动化测试里。它们需要真实账号、会产生费用或依赖在线服务。
+- TTS 只有接口，没有厂商实现。
+- 热重载看的是 `(mtime, size)`。只改文件内容、mtime 和大小都没变时，要等 `SIGHUP` 才会重读。
+- 自然月按网关进程的本地时区计算，没有单独的时区配置项。

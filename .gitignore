@@ -1,0 +1,29 @@
+# 密钥与环境文件：绝不进 git
+.env
+.env.*
+!.env.example
+secrets/*
+!secrets/*.example
+
+# 本地数据库（额度计量数据）
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 编辑器/系统
+.idea/
+.vscode/
+.DS_Store
+
+# 运行产物
+*.log

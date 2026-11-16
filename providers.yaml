@@ -1,0 +1,108 @@
+# ============================================================================
+# ASR 网关账号池配置（providers.yaml）
+# 修改本文件后**无需重启**：网关按 mtime 检测（或 kill -HUP <pid>）热重载。
+# ============================================================================
+
+settings:
+  # 额度用尽时的默认行为：
+  #   failover = 自动切到池内下一个有额度的账号（默认，用户拍板的方案 A）
+  #   strict   = 用首选账号（priority 最小的）额度用尽即报错，不自动切换
+  on_quota_exhausted: failover
+
+  # 按业务覆盖上面的策略（未列出的业务沿用默认值）
+  on_quota_exhausted_by_biz:
+    short: failover
+
+  # 短音频通道硬上限（秒）：超过直接 AUDIO_TOO_LONG，绝不把超长音频丢给厂商
+  short_max_seconds: 60
+  # 长音频（录音文件识别）网关内部轮询的总超时（秒）
+  file_timeout_seconds: 300
+  # 轮询 DescribeTaskStatus 的间隔（秒）
+  file_poll_interval_seconds: 2
+  # 实时识别：等待客户端/厂商响应的空闲超时（秒）
+  stream_idle_timeout_seconds: 20
+  # 单次上传大小上限（MB）
+  max_upload_mb: 100
+  # 单次厂商 HTTP 调用超时（秒）
+  request_timeout_seconds: 60
+
+  # 本地计量库（sqlite）；相对路径相对本文件所在目录的当前工作目录
+  database_path: data/asr_gateway.db
+
+  # 每日远端对账（GetUsageByDate）。本地计量为主，对账只用来补齐漏记。
+  reconcile:
+    enabled: true
+    interval_hours: 24
+    # 本地业务 -> 腾讯 GetUsageByDate 的 BizName
+    # 依据任务书：BizNameList=[asr_rt, asr_rec]；一句话识别（short）无对应统计项，仅本地计量
+    biz_map:
+      stream: asr_rt
+      file: asr_rec
+
+# ============================================================================
+# 账号池：同一 type 可以配多个账号（= 多份额度），额度按「账号 × 业务」计量
+# 字段：name / type / enabled / priority(小优先) / weight(同级加权随机) /
+#       capabilities / quota(按业务：monthly+unit，或 unlimited) / secrets / options
+# ============================================================================
+providers:
+  # ---------------- 腾讯云账号 1 ----------------
+  - name: tencent-acc1
+    type: tencent
+    enabled: true
+    priority: 10
+    weight: 1
+    capabilities: [short, file, stream]
+    # 密钥来源三选一：
+    #   secrets: secrets/tencent-acc1.env   （推荐：一账号一文件，权限 600）
+    #   secrets: env                        （读 TENCENT_SECRET_ID / TENCENT_SECRET_KEY / TENCENT_APP_ID）
+    #   secrets: env:TENCENT_2              （读 TENCENT_2_SECRET_ID / TENCENT_2_SECRET_KEY / TENCENT_2_APP_ID）
+    secrets: env
+    quota:
+      # 一句话识别：次/月
+      short: {monthly: 5000, unit: count}
+      # 实时语音识别：小时/月
+      stream: {monthly: 5, unit: hour}
+      # 录音文件识别：小时/月
+      file: {monthly: 5, unit: hour}
+    options:
+      region: ap-guangzhou
+      engine_short: 16k_zh
+      engine_file: 16k_zh
+      engine_stream: 16k_zh
+      # GetUsageByDate 的 Duration 单位（second | hour），腾讯文档未明确时的兜底开关
+      usage_duration_unit: second
+
+  # ---------------- 腾讯云账号 2（第二个额度池） ----------------
+  - name: tencent-acc2
+    type: tencent
+    enabled: true
+    priority: 10
+    weight: 1
+    capabilities: [short, file, stream]
+    secrets: env:TENCENT_2
+    quota:
+      short: {monthly: 5000, unit: count}
+      stream: {monthly: 5, unit: hour}
+      file: {monthly: 5, unit: hour}
+    options:
+      region: ap-guangzhou
+      engine_short: 16k_zh
+      engine_file: 16k_zh
+      engine_stream: 16k_zh
+
+  # ---------------- 本地自建 ASR（SenseVoice，127.0.0.1:8710） ----------------
+  # 过渡期兜底：零额度、无限量、不受厂商限流影响。priority 最大 = 永远排最后。
+  # 不支持 file（无长音频异步任务），能力协商时会被自动跳过。
+  # enabled 设为 false 可在自建服务下线后彻底排除它。
+  - name: local-sensevoice
+    type: local
+    enabled: true
+    priority: 100
+    weight: 1
+    capabilities: [short, stream]
+    quota:
+      short: {unlimited: true, unit: count}
+      stream: {unlimited: true, unit: hour}
+    options:
+      base_url: http://127.0.0.1:8710
+      model: sensevoice
