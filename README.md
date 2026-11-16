@@ -1,5 +1,7 @@
 # asr-gateway
 
+调用方对接见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
+
 独立的多厂商 ASR 网关。调用方只认一个地址、一个 `X-API-Key`。用哪家厂商、哪个账号，由服务端 `providers.yaml` 决定，改配置热生效。
 
 默认监听 `0.0.0.0:8720`。当前账号池是腾讯云免费额度（可配多个账号）加本地自建 ASR（`127.0.0.1:8710`，SenseVoice）兜底。
