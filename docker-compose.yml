@@ -1,0 +1,22 @@
+services:
+  asr-gateway:
+    # 镜像由 Woodpecker CI 构建并推内网 registry（版本 + latest 双 tag）
+    image: 100.64.0.88:5000/asr-gateway:${IMAGE_TAG:-latest}
+    container_name: asr-gateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8720}:8720"
+    env_file:
+      # 生产配置（真实腾讯云密钥）在宿主 /opt/deploy/asr-gateway/.env，绝不进镜像和仓库
+      - /opt/deploy/asr-gateway/.env
+    volumes:
+      # SQLite 记账库 + 自动生成的 admin_token 持久化
+      - ./data:/app/data
+      - ./secrets:/app/secrets
+    healthcheck:
+      # 容器内用 python urllib 探活，不依赖 curl
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8720/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

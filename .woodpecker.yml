@@ -1,0 +1,105 @@
+# Woodpecker CI — asr-gateway（compose 本机发布骨架）
+# 触发策略：tag v*（正式发版）/ manual（零输入=按当前提交构建部署，带 deploy_tag=重部署既有版本）
+# 日常 push 不触发。
+# 测试只用假厂商适配器，不消耗真实腾讯云额度（配额红线）。
+when:
+  - event: tag
+    ref: refs/tags/v*
+  - event: manual
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings:
+      depth: 0
+      partial: false
+      tags: true
+
+steps:
+  - name: resolve-tag
+    image: alpine:3.20
+    commands:
+      - |
+        set -eu
+        sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories
+        apk add --no-cache git
+        event="$${CI_PIPELINE_EVENT:-}"
+        if [ "$$event" = "tag" ]; then
+          tag="$${CI_COMMIT_TAG:-}"
+        else
+          tag="$${deploy_tag:-}"
+          if [ -z "$$tag" ]; then
+            tag="$${DEPLOY_TAG:-}"
+          fi
+          if [ -z "$$tag" ]; then
+            # 华总定案：manual 零输入 = 按当前提交构建部署，版本号 sha-<8>
+            tag="sha-$$(echo "$${CI_COMMIT_SHA:-}" | cut -c1-8)"
+            echo "manual 零输入，按当前提交部署 $$tag"
+          fi
+        fi
+        if printf '%s' "$$tag" | grep -q '^v'; then
+          if ! git rev-parse -q --verify "refs/tags/$$tag^{commit}" >/dev/null; then
+            if [ -n "$${CI_NETRC_MACHINE:-}" ] && [ -n "$${CI_NETRC_USERNAME:-}" ] && [ -n "$${CI_NETRC_PASSWORD:-}" ]; then
+              umask 077
+              printf 'machine %s\nlogin %s\npassword %s\n' \
+                "$$CI_NETRC_MACHINE" "$$CI_NETRC_USERNAME" "$$CI_NETRC_PASSWORD" > "$${HOME:-/root}/.netrc"
+            fi
+            git config --global --add safe.directory '*'
+            export GIT_TERMINAL_PROMPT=0
+            git fetch --tags --force origin
+            git rev-parse -q --verify "refs/tags/$$tag^{commit}" >/dev/null || { echo "origin 上不存在 tag $$tag" >&2; exit 1; }
+          fi
+          git checkout --force "$$tag"
+        fi
+        echo "$$tag" > .ci-release-tag
+        echo "版本 $$tag"
+
+  # 全量测试。假适配器替换真实厂商，绝不触碰腾讯云额度。
+  - name: test
+    image: python:3.12-slim
+    commands:
+      - pip install -q -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
+      - python -m pytest -q
+
+  - name: build-and-push
+    image: docker:26
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      REGISTRY_USER:
+        from_secret: registry_user
+      REGISTRY_PASS:
+        from_secret: registry_pass
+    commands:
+      - |
+        set -eu
+        tag="$$(cat .ci-release-tag)"
+        docker build -t "100.64.0.88:5000/asr-gateway:$$tag" -t "100.64.0.88:5000/asr-gateway:latest" .
+        echo "$$REGISTRY_PASS" | docker login 100.64.0.88:5000 -u "$$REGISTRY_USER" --password-stdin
+        docker push "100.64.0.88:5000/asr-gateway:$$tag"
+        docker push "100.64.0.88:5000/asr-gateway:latest"
+        docker logout 100.64.0.88:5000
+
+  - name: deploy
+    image: docker:26
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - |
+        set -eu
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+        tag="$$(cat .ci-release-tag)"
+        # compose 与生产 .env 都在宿主部署目录，CI 与手工部署读同一份配置
+        cd /opt/deploy/asr-gateway
+        IMAGE_TAG="$$tag" docker compose up -d --force-recreate
+        # 健康验证（覆盖容器启动期，20 次 x 15s）
+        for i in $$(seq 1 20); do
+          if wget --spider --timeout=10 "http://172.17.0.1:8720/health" 2>/dev/null; then
+            echo "asr-gateway $$tag 上线，/health 200"
+            exit 0
+          fi
+          sleep 15
+        done
+        echo "部署后 /health 5 分钟未就绪" >&2
+        docker logs --tail 30 asr-gateway >&2 || true
+        exit 1
