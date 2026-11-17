@@ -5,6 +5,8 @@
     WS   /v1/asr/stream       实时识别，令牌 scope 含 stream（查询参数 api_key 亦可）
     GET  /usage               厂商额度 + 令牌/业务用量
     GET  /health              健康检查（不鉴权）
+    GET  /favicon.ico         标签图标（不鉴权）
+    GET  /favicon.svg         标签图标（不鉴权）
     /admin/api/tokens         管理面，只认 Authorization: Bearer <ADMIN_TOKEN>
     GET / 与 GET /web         单文件控制台
 
@@ -24,7 +26,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import Cookie, Depends, FastAPI, File, Form, Header, Request, UploadFile, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .engine import Engine, get_engine, set_engine
@@ -35,7 +37,10 @@ from .admin_auth import SESSION_COOKIE
 logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = "X-API-Key"
-_CONSOLE_PATH = Path(__file__).resolve().parent / "static" / "console.html"
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_CONSOLE_PATH = _STATIC_DIR / "console.html"
+_FAVICON_SVG_PATH = _STATIC_DIR / "favicon.svg"
+_FAVICON_ICO_PATH = _STATIC_DIR / "favicon.ico"
 
 
 @dataclass
@@ -98,6 +103,9 @@ def create_app(
             set_engine(None)
 
     console_html = _CONSOLE_PATH.read_text(encoding="utf-8")
+    # 图标在进程内固定，路由不接收路径参数，避免把静态目录做成可遍历的文件服务。
+    favicon_svg = _FAVICON_SVG_PATH.read_bytes()
+    favicon_ico = _FAVICON_ICO_PATH.read_bytes()
     app = FastAPI(
         title="ASR Gateway",
         version=__version__,
@@ -563,6 +571,17 @@ def create_app(
         removed = engine.store.purge_audit(before=before)
         _audit(request, engine, "audit.purge", detail={"retention_days": retention_days, "removed": removed})
         return {"removed": removed, "retention_days": retention_days}
+
+    # ------------------------------------------------------------------ #
+    # 浏览器图标（不鉴权。浏览器会匿名请求，不能走令牌或管理令牌）
+    # ------------------------------------------------------------------ #
+    @app.get("/favicon.svg", include_in_schema=False)
+    async def favicon_svg_route() -> Response:
+        return Response(content=favicon_svg, media_type="image/svg+xml")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon_ico_route() -> Response:
+        return Response(content=favicon_ico, media_type="image/x-icon")
 
     # ------------------------------------------------------------------ #
     # 控制台（同进程静态页，请求自己带管理令牌）
