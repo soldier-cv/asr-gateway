@@ -1,6 +1,7 @@
 <template>
   <div class="auth-wrap">
     <section class="auth-card">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19c7 1 14-4 14-14C10 5 4 10 5 19z"></path><path d="M5 19c3-5 7-8 11-10"></path></svg></span>
       <h2>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>
         管理员登录

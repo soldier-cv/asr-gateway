@@ -1,6 +1,7 @@
 <template>
   <div class="auth-wrap">
     <section class="auth-card">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19c7 1 14-4 14-14C10 5 4 10 5 19z"></path><path d="M5 19c3-5 7-8 11-10"></path></svg></span>
       <h2>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7v6c0 5 4 7.5 9 8 5-.5 9-3 9-8V7z"></path><path d="M9 12l2 2 4-4"></path></svg>
         初始化 · 设置管理员

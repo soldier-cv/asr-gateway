@@ -1,7 +1,13 @@
 <template>
   <div class="shell">
     <header class="shell-header">
-      <h1>ASR 网关控制台</h1>
+      <div class="brand">
+        <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19c7 1 14-4 14-14C10 5 4 10 5 19z"></path><path d="M5 19c3-5 7-8 11-10"></path></svg></span>
+        <div>
+          <div class="brand-title">ASR 网关控制台</div>
+          <div class="brand-sub">多厂商语音识别 · 统一入口</div>
+        </div>
+      </div>
       <button type="button" @click="logout">退出登录</button>
     </header>
     <div class="layout">
