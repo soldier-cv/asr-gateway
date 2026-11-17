@@ -628,6 +628,19 @@ def test_console_serves_three_panels(tmp_path, monkeypatch):
         assert "/admin/api/tokens" in root.text
         assert "/usage" in root.text
         assert "/health" in root.text
+        assert '<link rel="icon" type="image/svg+xml" href="/favicon.svg">' in root.text
+        assert '<link rel="icon" href="/favicon.ico" sizes="any">' in root.text
+        svg = client.get("/favicon.svg")
+        ico = client.get("/favicon.ico")
+        assert svg.status_code == 200
+        assert svg.headers["content-type"].startswith("image/svg+xml")
+        assert svg.content.startswith(b"<svg")
+        assert b"<html" not in svg.content.lower()
+        assert ico.status_code == 200
+        assert ico.headers["content-type"].startswith("image/x-icon")
+        assert ico.content[:4] == b"\x00\x00\x01\x00"
+        assert not ico.content.lstrip().lower().startswith((b"<", b"<!doctype"))
+        assert client.get("/favicon.svg", headers={"X-API-Key": "not-a-token"}).status_code == 200
         assert "\u2014" not in root.text and "\u2013" not in root.text and "\u2015" not in root.text
         assert not any(ord(ch) > 0x2600 for ch in root.text if ord(ch) > 0x1F000)
     readme = Path("README.md").read_text(encoding="utf-8")
