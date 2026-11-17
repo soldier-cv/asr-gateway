@@ -190,6 +190,9 @@ class Engine:
         return {
             "status": "ok",
             "version": __version__,
+            # 首启引导：控制台据此决定显示「设置管理员」向导还是登录框。
+            # 只回布尔，不泄漏任何凭证信息。
+            "needs_setup": self.admins.needs_setup(),
             "config": {
                 "source": pool.source_path.name,  # 不对外暴露绝对文件路径
                 "revision": pool.revision,

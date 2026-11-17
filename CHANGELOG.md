@@ -5,6 +5,8 @@
 ## Unreleased
 
 ### Added
+- Web 控制台重写为 Vue 3 + Vite SPA（`web/`）：真实 history 路由（`/dashboard` 等）、组件化页面、统一 API 客户端拦截 401；多阶段 Dockerfile 构建产物由 FastAPI 同进程托管，CI 无需改动。
+- 首启向导 `/setup`：首次安装由用户自设管理员用户名/口令，提交即登录进仪表盘；`/health.needs_setup` 提供首启判定。
 - 本地开发/验收用 `docker-compose.local.yml`：从本地 Dockerfile 构建、读项目根 `.env`，与生产 compose 隔离。
 - 管理面：用户名 + 口令登录，服务端会话 Cookie（`admin_users` / `admin_sessions` 表），首次初始化管理员，改密入口。
 - 审计日志：访问日志（stdout）+ 安全事件落库（`audit_log` 表），控制台「日志审计」页可查与按保留天数清理。
@@ -13,6 +15,7 @@
 - favicon，安全响应头（CSP / X-Frame-Options / X-Content-Type-Options / Referrer-Policy）。
 
 ### Changed
+- **BREAKING** Web 控制台不再是单文件 HTML；旧的 localStorage 令牌机制移除，改服务端会话 Cookie。
 - **BREAKING** 配置从 `providers.yaml` / env 迁到数据库 + 页面配置面板，热生效；`providers.yaml` 退化为可选首次种子。
 - **BREAKING** 存储层改为 SQLAlchemy ORM，默认 sqlite，`DATABASE_URL` 可切 PostgreSQL/MySQL（需装驱动）。
 - **BREAKING** 权限拆两平面：数据面 `X-API-Key` 或 `Bearer <key>`（只认 tokens 表），管理面登录会话；静态 `ADMIN_TOKEN` 降级为兼容凭证。

@@ -62,11 +62,21 @@ class AdminService:
 
     # -- 首次初始化 ---------------------------------------------------------
     def bootstrap_if_empty(self) -> bool:
-        """没有任何管理员时初始化一个。返回是否创建了管理员。"""
+        """没有任何管理员时的引导。返回是否创建了管理员。
+
+        - 显式配置了 ADMIN_USERNAME / ADMIN_PASSWORD（脚本化部署）：沿用旧行为，
+          启动时直接建管理员，未给口令时仍生成随机口令写 secrets/admin_initial_password。
+        - 两者都没配（常规首次部署）：**不自动建管理员**，交给控制台首次访问时
+          的「设置管理员」向导（POST /setup），由用户自己填用户名和口令。
+        """
         if self.store.list_admin_users():
             return False
-        user = os.environ.get(ENV_ADMIN_USER, "").strip() or DEFAULT_ADMIN_USER
+        user = os.environ.get(ENV_ADMIN_USER, "").strip()
         password = os.environ.get(ENV_ADMIN_PASSWORD, "").strip()
+        if not user and not password:
+            # 首次安装：留给页面向导，不再往 secrets/ 写随机口令。
+            return False
+        user = user or DEFAULT_ADMIN_USER
         generated = not password
         if not password:
             password = secrets.token_urlsafe(18)
@@ -74,6 +84,23 @@ class AdminService:
         if generated:
             self._write_initial_password(user, password)
         return True
+
+    def needs_setup(self) -> bool:
+        """是否仍需在控制台首次设置管理员（库里没有任何管理员）。"""
+        return not self.store.list_admin_users()
+
+    def setup(self, username: str, password: str) -> dict[str, Any]:
+        """首次初始化：由用户自己设置管理员并直接建立会话。已有管理员时拒绝。"""
+        if self.store.list_admin_users():
+            raise Unauthorized("管理员已存在，请直接登录")
+        username = str(username).strip()
+        if not username or len(password) < 8:
+            raise Unauthorized("用户名非空且口令至少 8 个字符")
+        self.store.upsert_admin_user(username, hash_password(password), must_change=False)
+        session = self.authenticate(username, password)
+        if session is None:  # pragma: no cover - 刚写入的用户不应认证失败
+            raise Unauthorized("初始化失败，请重试")
+        return session
 
     def _write_initial_password(self, username: str, password: str) -> None:
         target = self.initial_password_path

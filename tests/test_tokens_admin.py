@@ -615,7 +615,7 @@ def test_cli_prints_plaintext_once(tmp_path, monkeypatch, capsys):
         service.close()
 
 
-def test_console_serves_three_panels(tmp_path, monkeypatch):
+def test_console_serves_spa(tmp_path, monkeypatch):
     app = make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         root = client.get("/")
@@ -624,13 +624,14 @@ def test_console_serves_three_panels(tmp_path, monkeypatch):
         assert web.status_code == 200
         assert "text/html" in root.headers["content-type"]
         assert root.text == web.text
-        for hook in ("panel-tokens", "panel-usage", "panel-health", "secret-modal", "secret-once", "secret-copy"):
-            assert f'id="{hook}"' in root.text
-        assert "asrAdminToken" in root.text
-        assert "localStorage" in root.text
-        assert "/admin/api/tokens" in root.text
-        assert "/usage" in root.text
-        assert "/health" in root.text
+        # Vue SPA 入口与构建产物引用（生产镜像由 Dockerfile 注入 web/dist）
+        assert '<div id="app"></div>' in root.text
+        assert "/assets/" in root.text
+        # history 路由：前端任意路径都回同一个 index.html
+        for path in ("/dashboard", "/tokens", "/config", "/setup"):
+            assert client.get(path).text == root.text
+        # 未匹配的 API 路径不返回 HTML
+        assert client.get("/admin/api/not-exist").status_code == 404
         assert '<link rel="icon" type="image/svg+xml" href="/favicon.svg">' in root.text
         assert '<link rel="icon" href="/favicon.ico" sizes="any">' in root.text
         svg = client.get("/favicon.svg")
@@ -829,14 +830,55 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
         for path in ("/", "/web"):
             status, text = _curl(port, [f"http://127.0.0.1:{port}{path}"])
             lines.append(f"GET {path}\nHTTP_STATUS:{status}\n" + "\n".join(
-                line for line in text.splitlines() if "panel-" in line or line.startswith("HTTP_STATUS:")
+                line for line in text.splitlines() if 'id="app"' in line or line.startswith("HTTP_STATUS:")
             ))
             assert status == 200, text
-            for hook in ("panel-tokens", "panel-usage", "panel-health"):
-                assert f'id="{hook}"' in text
+            assert '<div id="app"></div>' in text
     finally:
         server.should_exit = True
         thread.join(10)
         evidence = Path("/tmp/asr-gateway-curl-evidence.txt")
         evidence.write_text("\n\n".join(lines), encoding="utf-8")
     assert not thread.is_alive()
+
+
+# --------------------------------------------------------------------------- #
+# 首启向导：/health 声明 needs_setup，POST /setup 由用户自设管理员
+# --------------------------------------------------------------------------- #
+def test_first_time_setup_wizard(tmp_path, monkeypatch):
+    app = make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["needs_setup"] is True
+        assert client.get("/setup").status_code == 200
+        assert client.get("/auth-status").json() == {"authed": False, "username": None}
+
+        bad = client.post("/setup", json={"username": "boss", "password": "short"})
+        assert bad.status_code == 401, bad.text
+
+        resp = client.post("/setup", json={"username": "boss", "password": "strong-pass-123"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["ok"] is True
+        assert resp.json()["username"] == "boss"
+        assert "asr_admin_session" in resp.cookies
+
+        # 向导直接下发会话，落地即可进管理面；此后不再 needs_setup
+        assert client.get("/auth-status").json() == {"authed": True, "username": "boss"}
+        assert client.get("/admin/api/me").json()["username"] == "boss"
+        assert client.get("/health").json()["needs_setup"] is False
+
+        # 二次 setup 被拒，且新口令可正常登录
+        again = client.post("/setup", json={"username": "evil", "password": "strong-pass-456"})
+        assert again.status_code == 401, again.text
+        login = client.post("/admin/api/login", json={"username": "boss", "password": "strong-pass-123"})
+        assert login.status_code == 200, login.text
+
+
+def test_env_bootstrap_skips_setup_wizard(tmp_path, monkeypatch):
+    """脚本化部署显式配了管理员时，仍沿用启动即创建，不进向导。"""
+    monkeypatch.setenv("ADMIN_USERNAME", "envadmin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "env-pass-123")
+    app = make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["needs_setup"] is False
+        login = client.post("/admin/api/login", json={"username": "envadmin", "password": "env-pass-123"})
+        assert login.status_code == 200, login.text

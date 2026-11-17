@@ -128,7 +128,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 
 `PATCH /admin/api/tokens/<id>` 改 `scopes`、`monthly_limit`、`max_concurrent_stream`、`enabled`。`DELETE` 吊销。
 
-控制台：浏览器打开 `http://127.0.0.1:8720/` 或 `/web`。页面是单文件，原生 JS。首次把管理令牌存在本机 `localStorage`，之后请求都带它。六个模块：仪表、用量、令牌、提供商、配置面板，以及状态（融合在仪表里，读 `GET /health`）。配置面板可改供应商与全局设置并立即生效；提供商列表提供一键测活（只校验配置与密钥，不发起计费识别）。
+控制台：浏览器打开 `http://127.0.0.1:8720/`。前端是 Vue 3 + Vite 的 SPA，构建产物由网关同进程托管，支持 history 路由：`/dashboard`、`/tokens`、`/usage`、`/providers`、`/config`、`/audit` 都是真实 URL，可刷新、分享、前进后退。源码在 `web/`，`npm run build` 产出 `web/dist/`；生产镜像由多阶段 Dockerfile 注入该目录，CI 无需额外步骤。六个模块：仪表、用量、令牌、提供商、配置面板、日志审计。配置面板可改供应商与全局设置并立即生效；提供商列表提供一键测活（只校验配置与密钥，不发起计费识别）。
 
 `last_used_at` 在鉴权成功后由后台线程批量写入，不放在音频转发循环里。
 
@@ -137,7 +137,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 ### 两套权限，完全分开
 
 - **数据面（对外 API）**：极简模式，地址 + 一个 API Key 即可调用。Key 放 `Authorization: Bearer <key>`（推荐，兼容 OpenAI SDK 习惯）或 `X-API-Key: <key>`，服务端只查 `tokens` 表，与管理员凭证毫无关系。令牌的 scopes / business / 月度额度决定它能做什么、烧多快。
-- **管理面（控制台与管理接口）**：用户名 + 口令登录，成功后服务端下发会话 Cookie（`asr_admin_session`，HttpOnly）。首次启动若库里没有管理员：用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 初始化，否则建 `admin` 并把随机初始口令写入 `secrets/admin_initial_password`（权限 600），登录后用 `POST /admin/api/password` 修改。页面 `/`、`/web` 与所有 `/admin/api/*` 走会话鉴权；把数据面令牌当管理凭证会被 403 拒绝。
+- **管理面（控制台与管理接口）**：用户名 + 口令登录，成功后服务端下发会话 Cookie（`asr_admin_session`，HttpOnly）。首次启动若库里没有管理员，且未配置 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，页面会重定向到 `/setup` 向导，由用户自己填用户名与口令（≥8 字符），提交后直接进入仪表盘。脚本化部署仍可用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 让启动时创建管理员，跳过向导。`/health` 的 `needs_setup`（只回布尔）供前端判断首启状态。所有 `/admin/api/*` 走会话鉴权；把数据面令牌当管理凭证会被 403 拒绝。
 
 `ADMIN_TOKEN` 降级为兼容/引导用的静态管理令牌（CI、脚本），生产建议用登录方式。
 

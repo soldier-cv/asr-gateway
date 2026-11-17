@@ -27,6 +27,7 @@ from typing import Any, AsyncIterator
 from fastapi import Cookie, Depends, FastAPI, File, Form, Header, Request, UploadFile, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .engine import Engine, get_engine, set_engine
@@ -38,7 +39,10 @@ logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = "X-API-Key"
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
-_CONSOLE_PATH = _STATIC_DIR / "console.html"
+# Vue/Vite 构建产物。生产镜像由多阶段 Dockerfile 注入 web/dist；
+# 纯 Python 本地运行（未构建前端）时 _index_html 会回退到最小占位页。
+_WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
+_INDEX_PATH = _WEB_DIST / "index.html"
 _FAVICON_SVG_PATH = _STATIC_DIR / "favicon.svg"
 _FAVICON_ICO_PATH = _STATIC_DIR / "favicon.ico"
 
@@ -102,7 +106,6 @@ def create_app(
             await engine.aclose()
             set_engine(None)
 
-    console_html = _CONSOLE_PATH.read_text(encoding="utf-8")
     # 图标在进程内固定，路由不接收路径参数，避免把静态目录做成可遍历的文件服务。
     favicon_svg = _FAVICON_SVG_PATH.read_bytes()
     favicon_ico = _FAVICON_ICO_PATH.read_bytes()
@@ -112,6 +115,23 @@ def create_app(
         description="多厂商 ASR 网关：厂商无关契约 + 免费额度护栏 + 协议转换",
         lifespan=lifespan,
     )
+
+    # Vite 产物：JS/CSS 由 /assets 静态托管；index.html 由 SPA 兜底路由返回。
+    _assets_dir = _WEB_DIST / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    def _index_html() -> HTMLResponse:
+        if _INDEX_PATH.is_file():
+            html = _INDEX_PATH.read_text(encoding="utf-8")
+        else:
+            # 纯 Python 本地运行（未构建前端）时的最小占位，保证 API 仍可用。
+            html = (
+                '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+                '<title>ASR 网关控制台</title></head><body><div id="app"></div>'
+                '</body></html>'
+            )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------------ #
     # 中间件：安全响应头 + 请求日志（访问日志，补上原先缺失的请求日志）
@@ -390,6 +410,51 @@ def create_app(
         )
 
     # ------------------------------------------------------------------ #
+    # 会话状态探测（公开）：始终 200，只回「当前 Cookie 是否已认证」。
+    # 前端首启/刷新时用它判断去向，避免拿 /admin/api/me 的 401 污染浏览器控制台。
+    # 放在 /admin/api/* 之外，不放宽任何管理接口的鉴权约束。
+    # ------------------------------------------------------------------ #
+    @app.get("/auth-status", include_in_schema=False)
+    async def auth_status(request: Request, engine: Engine = Depends(_engine)) -> dict[str, Any]:
+        session = engine.admins.validate_session(request.cookies.get(SESSION_COOKIE))
+        return {"authed": bool(session), "username": session["username"] if session else None}
+
+    # ------------------------------------------------------------------ #
+    # 首次初始化（公开）：仅当库里还没有管理员时可用，由用户自己设置管理员。
+    # 放在 /admin/api/* 之外，避免放宽任何管理接口的鉴权约束。
+    # ------------------------------------------------------------------ #
+    @app.post("/setup")
+    async def first_time_setup(request: Request, engine: Engine = Depends(_engine)) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        session = engine.admins.setup(
+            username=str(body.get("username", "")),
+            password=str(body.get("password", "")),
+        )
+        request.state.admin_username = session["username"]
+        _audit(request, engine, "admin.setup", target=session["username"], actor=session["username"])
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "username": session["username"],
+                "expires_at": session["expires_at"],
+            }
+        )
+        resp.set_cookie(
+            SESSION_COOKIE,
+            session["token"],
+            max_age=int(session["expires_at"]) - int(__import__("time").time()),
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return resp
+
+    # ------------------------------------------------------------------ #
     # 管理面登录（用户名 + 口令 → 服务端会话 Cookie）
     # ------------------------------------------------------------------ #
     @app.post("/admin/api/login")
@@ -591,18 +656,23 @@ def create_app(
         return Response(content=favicon_ico, media_type="image/x-icon")
 
     # ------------------------------------------------------------------ #
-    # 控制台（同进程静态页，请求自己带管理令牌）
+    # SPA 入口：history 路由的任意前端路径都回 index.html。
+    # 注册在所有 API 路由之后，由 FastAPI 的注册顺序保证 API 优先匹配。
     # ------------------------------------------------------------------ #
-    def _console() -> HTMLResponse:
-        return HTMLResponse(console_html, headers={"Cache-Control": "no-store"})
-
     @app.get("/", include_in_schema=False)
-    async def console_root() -> HTMLResponse:
-        return _console()
+    async def spa_root() -> HTMLResponse:
+        return _index_html()
 
     @app.get("/web", include_in_schema=False)
-    async def console_web() -> HTMLResponse:
-        return _console()
+    async def spa_web() -> HTMLResponse:
+        return _index_html()
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str) -> HTMLResponse:
+        # 已知 API 前缀不该返回 HTML（未匹配的接口应 404）
+        if full_path.startswith(("admin/", "v1/")):
+            raise NotFound("接口不存在")
+        return _index_html()
 
     return app
 

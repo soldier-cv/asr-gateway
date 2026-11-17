@@ -1,0 +1,41 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import { auth, refreshAuth } from './auth'
+import AppShell from './components/AppShell.vue'
+import SetupView from './views/SetupView.vue'
+import LoginView from './views/LoginView.vue'
+import DashboardView from './views/DashboardView.vue'
+import TokensView from './views/TokensView.vue'
+import UsageView from './views/UsageView.vue'
+import ProvidersView from './views/ProvidersView.vue'
+import ConfigView from './views/ConfigView.vue'
+import AuditView from './views/AuditView.vue'
+
+export const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/setup', name: 'setup', component: SetupView },
+    { path: '/login', name: 'login', component: LoginView },
+    {
+      path: '/',
+      component: AppShell,
+      children: [
+        { path: '', redirect: '/dashboard' },
+        { path: 'dashboard', name: 'dashboard', component: DashboardView, meta: { title: '仪表' } },
+        { path: 'tokens', name: 'tokens', component: TokensView, meta: { title: '令牌' } },
+        { path: 'usage', name: 'usage', component: UsageView, meta: { title: '用量' } },
+        { path: 'providers', name: 'providers', component: ProvidersView, meta: { title: '提供商' } },
+        { path: 'config', name: 'config', component: ConfigView, meta: { title: '配置面板' } },
+        { path: 'audit', name: 'audit', component: AuditView, meta: { title: '日志审计' } },
+      ],
+    },
+    { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+  ],
+})
+
+router.beforeEach(async (to) => {
+  if (!auth.ready) await refreshAuth()
+  if (auth.needsSetup && to.name !== 'setup') return { name: 'setup' }
+  if (!auth.needsSetup && !auth.authed && to.name !== 'login') return { name: 'login' }
+  if (auth.authed && (to.name === 'login' || to.name === 'setup')) return { name: 'dashboard' }
+  return true
+})

@@ -25,6 +25,10 @@ htmlcov/
 .vscode/
 .DS_Store
 
+# 前端构建产物 / Node 依赖
+web/node_modules/
+web/dist/
+
 # 运行产物
 *.log
 

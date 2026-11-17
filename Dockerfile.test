@@ -1,3 +1,11 @@
+# 前端构建：与生产共用同一套 Vue 产物，保证测试跑的是真实 index.html
+FROM node:20-alpine AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --registry=https://registry.npmmirror.com
+COPY web/ ./
+RUN npm run build
+
 # 验收测试镜像：与 CI 同构的 Linux 环境，Windows 本机以 docker run 跑测试为准。
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -45,4 +53,5 @@ RUN printf '%s\n' \
   > /usr/local/bin/curl && chmod +x /usr/local/bin/curl
 
 COPY . .
+COPY --from=web /web/dist ./web/dist
 CMD ["sh", "-c", "mkdir -p data && alembic upgrade head && pytest -q"]

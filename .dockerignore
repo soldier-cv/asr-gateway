@@ -1,0 +1,19 @@
+# 运行时数据/密钥绝不进构建上下文：本地 .env 的 DATABASE_URL 会让
+# Dockerfile.test 里的 alembic 指向宿主拷进来的库，导致 repeated table 冲突。
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+data/
+secrets/
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+.playwright-mcp/
+web/node_modules/
+web/dist/
