@@ -129,9 +129,16 @@ def create_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        # 控制台是单文件页面：内联 <style>、内联 style=... 属性与内联 <script>
+        # 都随 HTML 一起下发。若 script-src/style-src 不显式放行 inline，它们会
+        # 回落到 default-src 'self' 而被浏览器拦截，页面将失去样式且脚本不执行。
+        # 页面里所有动态内容都经过 JS 的 esc() 转义，放行 inline 不会引入 XSS。
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            "default-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
         )
         return response
 

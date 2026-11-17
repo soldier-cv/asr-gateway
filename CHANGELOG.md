@@ -5,6 +5,7 @@
 ## Unreleased
 
 ### Added
+- 本地开发/验收用 `docker-compose.local.yml`：从本地 Dockerfile 构建、读项目根 `.env`，与生产 compose 隔离。
 - 管理面：用户名 + 口令登录，服务端会话 Cookie（`admin_users` / `admin_sessions` 表），首次初始化管理员，改密入口。
 - 审计日志：访问日志（stdout）+ 安全事件落库（`audit_log` 表），控制台「日志审计」页可查与按保留天数清理。
 - 控制台新增模块：仪表、配置面板、提供商管理（含一键测活）、日志审计；登录框居中。
@@ -20,6 +21,7 @@
 - `token_usage` / `admin_sessions` 加外键级联；`/health` 不暴露绝对路径；令牌列表分页。
 
 ### Fixed
+- 控制台 CSP 放行内联样式/脚本：此前 `default-src 'self'` 拦截单文件页面的内联 `<style>`/`style=...`/`<script>`，导致页面无样式、图标异常放大、脚本不执行。
 - `/usage` 数据面 `Bearer` 调用在带会话场景外的 401 误判。
 - 单测中遗留 key 与统一凭证模型的语义不一致。
 

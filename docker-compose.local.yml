@@ -1,0 +1,33 @@
+# 本地开发/验收用 compose（不进生产）。
+# 与生产 docker-compose.yml 的区别：
+#   1) 从本地 Dockerfile 构建镜像，而不是拉内网 registry 的镜像；
+#   2) env_file 用项目根的 .env（生产用 /opt/deploy/asr-gateway/.env）；
+#   3) 容器名加 -local 后缀，避免与同机生产容器冲突。
+#
+# 用法（在项目根目录执行）：
+#   docker compose -f docker-compose.local.yml up -d --build
+#   docker compose -f docker-compose.local.yml logs -f
+#   docker compose -f docker-compose.local.yml down
+services:
+  asr-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: asr-gateway:local
+    container_name: asr-gateway-local
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8720}:8720"
+    env_file:
+      - .env
+    volumes:
+      # SQLite 记账库 + 配置 + 自动生成的 admin_token 持久化到项目目录。
+      - ./data:/app/data
+      - ./secrets:/app/secrets
+    healthcheck:
+      # 容器内用 python urllib 探活，不依赖 curl
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8720/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
