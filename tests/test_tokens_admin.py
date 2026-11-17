@@ -437,7 +437,9 @@ def test_admin_plane_rejects_agent_keys(tmp_path, monkeypatch):
         raw = created["token"]
         token_id = created["id"]
         legacy = "asrk_legacy_only_not_a_token"
+        # 统一真相源：被停用的令牌仍是 agent 凭证（管理面 403），但数据面 401。
         client.app.state.engine.store.add_api_key("legacy", hash_api_key(legacy))
+        client.app.state.engine.store.disable_api_key("legacy")
 
         for method, path, payload in (
             ("GET", "/admin/api/tokens", None),
@@ -479,7 +481,8 @@ def test_admin_plane_rejects_agent_keys(tmp_path, monkeypatch):
             assert legacy_resp.status_code == 403
 
         assert short_call(client, raw).status_code == 200
-        assert_error(short_call(client, legacy), 401, str(ErrorCode.UNAUTHORIZED))
+        # 被停用的令牌：数据面按 TOKEN_DISABLED 拒绝，管理面仍识别为 agent 凭证 403
+        assert_error(short_call(client, legacy), 403, str(ErrorCode.TOKEN_DISABLED))
         assert_error(short_call(client, ADMIN), 401, str(ErrorCode.UNAUTHORIZED))
         still = client.get("/admin/api/tokens", headers=admin_headers())
         assert still.status_code == 200

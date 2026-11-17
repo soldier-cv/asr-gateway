@@ -437,7 +437,7 @@ class TokenService:
         if not self.has_tokens():
             raise Unauthorized(
                 "网关未配置任何 API Key：请用 `python -m asr_gateway.apikeys create --name <名字>` 创建，"
-                "或设置环境变量 ASR_GATEWAY_API_KEY。默认拒绝，不提供匿名访问。"
+                "或设置环境变量 ASR_GATEWAY_API_KEY。"
             )
         raise Unauthorized("API Key 缺失或无效（请求头 X-API-Key）")
 

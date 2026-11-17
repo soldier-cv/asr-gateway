@@ -10,7 +10,8 @@ services:
       # 生产配置（真实腾讯云密钥）在宿主 /opt/deploy/asr-gateway/.env，绝不进镜像和仓库
       - /opt/deploy/asr-gateway/.env
     volumes:
-      # SQLite 记账库 + 自动生成的 admin_token 持久化
+      # SQLite 记账库 + 配置 + 自动生成的 admin_token 持久化。
+      # 切 PostgreSQL/MySQL 时用 env 文件里的 DATABASE_URL，可不挂载 ./data。
       - ./data:/app/data
       - ./secrets:/app/secrets
     healthcheck:

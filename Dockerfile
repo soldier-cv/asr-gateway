@@ -11,11 +11,12 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
 
-# providers.yaml 是无密钥的样例配置（真实密钥全部来自 env），可安全进镜像
+# providers.yaml 仅作为首次初始化的可选种子；配置入库后以数据库为准，页面可改。
 COPY providers.yaml ./
 COPY asr_gateway ./asr_gateway
 
 EXPOSE 8720
 
-# 数据目录（SQLite 月度记账）由 compose 挂载持久化
+# 数据目录（SQLite 记账库 + 配置 + admin_token）由 compose 挂载持久化。
+# 切 PostgreSQL 时用 DATABASE_URL，无需挂载 data 目录。
 CMD ["uvicorn", "asr_gateway.app:app", "--host", "0.0.0.0", "--port", "8720"]

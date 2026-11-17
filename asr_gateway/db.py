@@ -1,20 +1,16 @@
-"""sqlite 本地存储：额度计量流水 + 网关 API Key + 远端对账快照。
+"""持久层：SQLAlchemy 封装（sqlite 默认，DATABASE_URL 可切 PostgreSQL/MySQL）。
 
-为什么用 sqlite：
-    单机单进程网关，需要的只是「追加写流水 + 按月聚合」，sqlite 零运维、事务可靠、
-    进程崩溃也不会丢已提交记录。相比引入 Redis/PG，部署面小一个数量级。
+对外 ``Store`` 的方法签名与旧版完全一致，业务层无需感知底层从 sqlite3 换成了 ORM。
+另外新增「配置入数据库」所需的 CRUD：settings / providers / config_version。
 
-表设计要点：
-    * usage_records 只追加（append-only），按 (provider, biz, billing_month) 建索引，
-      月度用量就是一次 SUM 聚合 —— 不做「计数器自增」，避免计数漂移无法审计；
-    * 金额统一存**基准单位**（count 或 second），展示时再换算成「次 / 小时」；
-    * remote_calibration 记录每天 GetUsageByDate 的远端值，用于校准本地流水。
+为什么用 ORM：把存储细节收敛到一层，切换数据库只需改 DATABASE_URL 与驱动，
+不必改 quota / tokens / router 等业务代码。单机仍用 sqlite（零运维），
+需要多实例或托管数据库时切 PostgreSQL 即可。
 """
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -22,73 +18,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS usage_records (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider         TEXT    NOT NULL,
-    biz              TEXT    NOT NULL,
-    billing_month    TEXT    NOT NULL,           -- YYYY-MM（自然月）
-    unit             TEXT    NOT NULL,           -- count | second（基准单位）
-    amount           REAL    NOT NULL,
-    duration_seconds REAL,
-    request_id       TEXT,
-    created_at       INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_usage_provider_biz_month
-    ON usage_records (provider, biz, billing_month);
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
 
-CREATE TABLE IF NOT EXISTS remote_calibration (
-    provider      TEXT    NOT NULL,
-    biz           TEXT    NOT NULL,
-    billing_month TEXT    NOT NULL,
-    unit          TEXT    NOT NULL,
-    amount        REAL    NOT NULL,              -- 基准单位
-    source        TEXT    NOT NULL,              -- 例如 tencent:GetUsageByDate
-    fetched_at    INTEGER NOT NULL,
-    PRIMARY KEY (provider, biz, billing_month)
-);
-
-CREATE TABLE IF NOT EXISTS api_keys (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    name         TEXT    NOT NULL UNIQUE,
-    key_hash     TEXT    NOT NULL UNIQUE,        -- sha256(明文)，只存哈希
-    created_at   INTEGER NOT NULL,
-    last_used_at INTEGER,
-    enabled      INTEGER NOT NULL DEFAULT 1
-);
-
--- 调用方令牌。明文只在发放时返回一次，库内只有 sha256 与前 8 位展示前缀。
--- 额度按 token_id 记账：同 business 的两枚令牌互不影响。
-CREATE TABLE IF NOT EXISTS tokens (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    name                  TEXT    NOT NULL,
-    key_prefix            TEXT    NOT NULL,       -- 明文的前 8 位，仅用于展示
-    key_hash              TEXT    NOT NULL UNIQUE,-- sha256(明文)
-    scopes                TEXT    NOT NULL,       -- JSON 数组，short/file/stream 的子集
-    business              TEXT    NOT NULL,       -- 业务绑定，例如「采数盒语音」
-    monthly_limit         INTEGER,                -- 令牌级月度上限（次）；NULL = 不限
-    max_concurrent_stream INTEGER NOT NULL DEFAULT 1,
-    enabled               INTEGER NOT NULL DEFAULT 1,
-    created_at            INTEGER NOT NULL,
-    last_used_at          INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_tokens_business ON tokens (business);
-
-CREATE TABLE IF NOT EXISTS token_usage (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    token_id      INTEGER NOT NULL,
-    capability    TEXT    NOT NULL,              -- short | file | stream
-    billing_month TEXT    NOT NULL,              -- YYYY-MM
-    amount        REAL    NOT NULL,              -- 成功调用记 1 次
-    created_at    INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_token_usage_token_month
-    ON token_usage (token_id, billing_month);
-"""
+from .orm import (
+    ConfigMeta,
+    ProviderConfig,
+    RemoteCalibration,
+    Setting,
+    Token,
+    TokenUsage,
+    UsageRecord,
+    create_db_engine,
+    database_url_from_env,
+    normalize_database_url,
+)
 
 
 @dataclass(frozen=True)
-class UsageRecord:
+class UsageRecordView:
     provider: str
     biz: str
     billing_month: str
@@ -99,35 +47,61 @@ class UsageRecord:
     created_at: int
 
 
+# 兼容旧名（部分外部脚本 from db import UsageRecord）
+UsageRecordViewAlias = UsageRecordView
+
+
 class Store:
-    """sqlite 封装。每次操作独立连接（短事务），线程安全交给 sqlite 自身 + WAL。"""
+    """SQLAlchemy 存储。每次操作一个短 session；sqlite 下由 WAL + 进程内锁保证一致。"""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        raw = str(path)
+        self.path: Path = Path(raw)  # 保留：测试与排障会读取该路径（sqlite 文件）
+        self.url: str = database_url_from_env(raw)
+        self._engine, self._session_factory = create_db_engine(self.url)
         self._lock = threading.RLock()
-        if str(self.path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.is_sqlite = self.url.startswith("sqlite:")
+        if self.is_sqlite and ":memory:" not in self.url and "mode=memory" not in self.url:
+            # 让 Path.parent 存在（sqlite 文件需要目录）
+            target = raw
+            if ":///" in self.url:
+                target = self.url.split("sqlite:///", 1)[1].split("?", 1)[0]
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
 
     # -- 连接 ---------------------------------------------------------------
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
+    def _session(self) -> Iterator[Session]:
+        s = self._session_factory()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=15000")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            yield conn
-            conn.commit()
+            yield s
+            s.commit()
         except Exception:
-            conn.rollback()
+            s.rollback()
             raise
         finally:
-            conn.close()
+            s.close()
+
+    SCHEMA_VERSION = 1
 
     def init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.executescript(SCHEMA)
+        """应用 schema：走 Alembic 版本化迁移，不在启动热路径散落 DDL。
+
+        生产由 CI/部署步骤显式执行 `alembic upgrade head`；这里再做一次幂等
+        upgrade 作为兜底（Alembic 对已到 head 的库是空操作），保证单进程本地
+        启动也有完整表结构。"""
+        try:
+            from alembic import command
+            from alembic.config import Config
+
+            cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+            cfg.set_main_option("sqlalchemy.url", self.url)
+            command.upgrade(cfg, "head")
+        except Exception:  # noqa: BLE001 - 迁移不可用时退回 create_all（测试/无 alembic 环境）
+            from .orm import Base
+
+            with self._lock:
+                Base.metadata.create_all(self._engine)
+                self.set_schema_version(self.SCHEMA_VERSION)
 
     # -- 用量流水 -----------------------------------------------------------
     def record_usage(
@@ -143,68 +117,64 @@ class Store:
         created_at: int | None = None,
     ) -> None:
         if amount <= 0:
-            return  # 零用量不落库（本地自建/失败调用）
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO usage_records"
-                " (provider, biz, billing_month, unit, amount, duration_seconds, request_id, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    provider,
-                    biz,
-                    billing_month,
-                    unit,
-                    float(amount),
-                    None if duration_seconds is None else float(duration_seconds),
-                    request_id,
-                    int(created_at if created_at is not None else time.time()),
-                ),
-            )
+            return
+        row = UsageRecord(
+            provider=provider,
+            biz=biz,
+            billing_month=billing_month,
+            unit=unit,
+            amount=float(amount),
+            duration_seconds=None if duration_seconds is None else float(duration_seconds),
+            request_id=request_id,
+            created_at=int(created_at if created_at is not None else time.time()),
+        )
+        with self._lock, self._session() as s:
+            s.add(row)
 
     def usage_for(self, provider: str, biz: str, billing_month: str) -> float:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) AS total FROM usage_records"
-                " WHERE provider = ? AND biz = ? AND billing_month = ?",
-                (provider, biz, billing_month),
-            ).fetchone()
-        return float(row["total"]) if row else 0.0
+        with self._session() as s:
+            total = s.execute(
+                select(func.coalesce(func.sum(UsageRecord.amount), 0.0)).where(
+                    UsageRecord.provider == provider,
+                    UsageRecord.biz == biz,
+                    UsageRecord.billing_month == billing_month,
+                )
+            ).scalar_one()
+        return float(total or 0.0)
 
     def usage_totals(self, billing_month: str) -> dict[tuple[str, str], float]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT provider, biz, COALESCE(SUM(amount), 0) AS total FROM usage_records"
-                " WHERE billing_month = ? GROUP BY provider, biz",
-                (billing_month,),
-            ).fetchall()
-        return {(r["provider"], r["biz"]): float(r["total"]) for r in rows}
+        with self._session() as s:
+            rows = s.execute(
+                select(UsageRecord.provider, UsageRecord.biz, func.coalesce(func.sum(UsageRecord.amount), 0.0))
+                .where(UsageRecord.billing_month == billing_month)
+                .group_by(UsageRecord.provider, UsageRecord.biz)
+            ).all()
+        return {(r[0], r[1]): float(r[2] or 0.0) for r in rows}
 
     def usage_record_count(self, provider: str, biz: str, billing_month: str) -> int:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM usage_records"
-                " WHERE provider = ? AND biz = ? AND billing_month = ?",
-                (provider, biz, billing_month),
-            ).fetchone()
-        return int(row["n"]) if row else 0
+        with self._session() as s:
+            n = s.execute(
+                select(func.count(UsageRecord.id)).where(
+                    UsageRecord.provider == provider,
+                    UsageRecord.biz == biz,
+                    UsageRecord.billing_month == billing_month,
+                )
+            ).scalar_one()
+        return int(n or 0)
 
-    def recent_usage(self, limit: int = 50) -> list[UsageRecord]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT provider, biz, billing_month, unit, amount, duration_seconds, request_id, created_at"
-                " FROM usage_records ORDER BY id DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
+    def recent_usage(self, limit: int = 50) -> list[UsageRecordView]:
+        with self._session() as s:
+            rows = s.execute(select(UsageRecord).order_by(UsageRecord.id.desc()).limit(int(limit))).scalars().all()
         return [
-            UsageRecord(
-                provider=r["provider"],
-                biz=r["biz"],
-                billing_month=r["billing_month"],
-                unit=r["unit"],
-                amount=float(r["amount"]),
-                duration_seconds=r["duration_seconds"],
-                request_id=r["request_id"],
-                created_at=int(r["created_at"]),
+            UsageRecordView(
+                provider=r.provider,
+                biz=r.biz,
+                billing_month=r.billing_month,
+                unit=r.unit,
+                amount=float(r.amount),
+                duration_seconds=r.duration_seconds,
+                request_id=r.request_id,
+                created_at=int(r.created_at),
             )
             for r in rows
         ]
@@ -221,86 +191,100 @@ class Store:
         source: str,
         fetched_at: int | None = None,
     ) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO remote_calibration"
-                " (provider, biz, billing_month, unit, amount, source, fetched_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT(provider, biz, billing_month) DO UPDATE SET"
-                "   unit=excluded.unit, amount=excluded.amount,"
-                "   source=excluded.source, fetched_at=excluded.fetched_at",
-                (
-                    provider,
-                    biz,
-                    billing_month,
-                    unit,
-                    float(amount),
-                    source,
-                    int(fetched_at if fetched_at is not None else time.time()),
-                ),
-            )
+        values = dict(
+            unit=unit,
+            amount=float(amount),
+            source=source,
+            fetched_at=int(fetched_at if fetched_at is not None else time.time()),
+        )
+        with self._lock, self._session() as s:
+            existing = s.get(RemoteCalibration, (provider, biz, billing_month))
+            if existing is None:
+                s.add(RemoteCalibration(provider=provider, biz=biz, billing_month=billing_month, **values))
+            else:
+                for k, v in values.items():
+                    setattr(existing, k, v)
 
     def get_calibration(self, provider: str, biz: str, billing_month: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT provider, biz, billing_month, unit, amount, source, fetched_at"
-                " FROM remote_calibration WHERE provider = ? AND biz = ? AND billing_month = ?",
-                (provider, biz, billing_month),
-            ).fetchone()
-        if row is None:
-            return None
-        return {
-            "provider": row["provider"],
-            "biz": row["biz"],
-            "billing_month": row["billing_month"],
-            "unit": row["unit"],
-            "amount": float(row["amount"]),
-            "source": row["source"],
-            "fetched_at": int(row["fetched_at"]),
-        }
+        with self._session() as s:
+            r = s.get(RemoteCalibration, (provider, biz, billing_month))
+            if r is None:
+                return None
+            return {
+                "provider": r.provider,
+                "biz": r.biz,
+                "billing_month": r.billing_month,
+                "unit": r.unit,
+                "amount": float(r.amount),
+                "source": r.source,
+                "fetched_at": int(r.fetched_at),
+            }
 
     def calibration_last_fetch(self, provider: str) -> int | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT MAX(fetched_at) AS ts FROM remote_calibration WHERE provider = ?", (provider,)
-            ).fetchone()
-        return int(row["ts"]) if row and row["ts"] is not None else None
+        with self._session() as s:
+            ts = s.execute(
+                select(func.max(RemoteCalibration.fetched_at)).where(RemoteCalibration.provider == provider)
+            ).scalar_one()
+        return int(ts) if ts is not None else None
 
-    # -- API Key -----------------------------------------------------------
+    # -- API Key（兼容命名，统一落到 tokens 表：唯一真相源）-----------------
     def add_api_key(self, name: str, key_hash: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO api_keys (name, key_hash, created_at, enabled) VALUES (?, ?, ?, 1)"
-                " ON CONFLICT(name) DO UPDATE SET key_hash=excluded.key_hash, enabled=1",
-                (name, key_hash, int(time.time())),
-            )
+        """以 key_hash 登记一枚全能力令牌。旧 API Key 与令牌共用一张表。"""
+        with self._lock, self._session() as s:
+            existing = s.execute(select(Token).where(Token.key_hash == key_hash)).scalars().first()
+            if existing is None:
+                s.add(
+                    Token(
+                        name=name,
+                        key_prefix=key_hash[:8],
+                        key_hash=key_hash,
+                        scopes='["short", "file", "stream"]',
+                        business=name,
+                        monthly_limit=None,
+                        max_concurrent_stream=1,
+                        enabled=1,
+                        created_at=int(time.time()),
+                    )
+                )
+            else:
+                existing.enabled = 1
 
     def enabled_key_hashes(self) -> list[tuple[int, str]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT id, key_hash FROM api_keys WHERE enabled = 1").fetchall()
-        return [(int(r["id"]), str(r["key_hash"])) for r in rows]
+        with self._session() as s:
+            rows = s.execute(select(Token.id, Token.key_hash).where(Token.enabled == 1)).all()
+        return [(int(r[0]), str(r[1])) for r in rows]
 
     def touch_api_key(self, key_id: int) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (int(time.time()), key_id))
+        with self._lock, self._session() as s:
+            row = s.get(Token, int(key_id))
+            if row is not None:
+                row.last_used_at = int(time.time())
 
     def list_api_keys(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, name, created_at, last_used_at, enabled FROM api_keys ORDER BY id"
-            ).fetchall()
-        return [dict(r) for r in rows]
+        with self._session() as s:
+            rows = s.execute(select(Token).order_by(Token.id)).scalars().all()
+        return [
+            {
+                "id": int(r.id),
+                "name": r.name,
+                "created_at": int(r.created_at),
+                "last_used_at": None if r.last_used_at is None else int(r.last_used_at),
+                "enabled": int(r.enabled),
+            }
+            for r in rows
+        ]
 
     def disable_api_key(self, name: str) -> bool:
-        with self._lock, self._connect() as conn:
-            cur = conn.execute("UPDATE api_keys SET enabled = 0 WHERE name = ?", (name,))
-            return cur.rowcount > 0
+        with self._lock, self._session() as s:
+            rows = s.execute(select(Token).where(Token.name == name)).scalars().all()
+            for row in rows:
+                row.enabled = 0
+            return bool(rows)
 
     def all_key_hashes(self) -> list[str]:
-        """全部旧式 API Key 哈希（含已停用）。管理面用来识别 agent 凭证。"""
-        with self._connect() as conn:
-            rows = conn.execute("SELECT key_hash FROM api_keys").fetchall()
-        return [str(r["key_hash"]) for r in rows]
+        with self._session() as s:
+            rows = s.execute(select(Token.key_hash)).scalars().all()
+        return [str(r) for r in rows]
 
     # -- 调用方令牌 --------------------------------------------------------
     def insert_token(
@@ -316,76 +300,50 @@ class Store:
         enabled: bool = True,
         created_at: int | None = None,
     ) -> int:
-        now = int(created_at if created_at is not None else time.time())
-        with self._lock, self._connect() as conn:
-            cur = conn.execute(
-                "INSERT INTO tokens"
-                " (name, key_prefix, key_hash, scopes, business, monthly_limit,"
-                "  max_concurrent_stream, enabled, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    name,
-                    key_prefix,
-                    key_hash,
-                    scopes_json,
-                    business,
-                    monthly_limit,
-                    int(max_concurrent_stream),
-                    1 if enabled else 0,
-                    now,
-                ),
-            )
-            return int(cur.lastrowid)
+        row = Token(
+            name=name,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            scopes=scopes_json,
+            business=business,
+            monthly_limit=monthly_limit,
+            max_concurrent_stream=int(max_concurrent_stream),
+            enabled=1 if enabled else 0,
+            created_at=int(created_at if created_at is not None else time.time()),
+        )
+        with self._lock, self._session() as s:
+            s.add(row)
+            s.flush()
+            return int(row.id)
+
+    def _token_rows(self, stmt: Any) -> list[dict[str, Any]]:
+        with self._session() as s:
+            rows = s.execute(stmt).scalars().all()
+        return [self._token_row(r) for r in rows]
 
     def token_auth_rows(self) -> list[dict[str, Any]]:
-        """鉴权扫描用。含 key_hash，调用方不得把这一列写进响应。"""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
-                " max_concurrent_stream, enabled, created_at, last_used_at"
-                " FROM tokens ORDER BY id"
-            ).fetchall()
-        return [self._token_row(r) for r in rows]
+        return self._token_rows(select(Token).order_by(Token.id))
 
     def get_token(self, token_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
-                " max_concurrent_stream, enabled, created_at, last_used_at"
-                " FROM tokens WHERE id = ?",
-                (int(token_id),),
-            ).fetchone()
-        return self._token_row(row) if row else None
+        with self._session() as s:
+            r = s.get(Token, int(token_id))
+        return self._token_row(r) if r is not None else None
 
     def find_tokens_by_name(self, name: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, name, key_prefix, key_hash, scopes, business, monthly_limit,"
-                " max_concurrent_stream, enabled, created_at, last_used_at"
-                " FROM tokens WHERE name = ? ORDER BY id",
-                (name,),
-            ).fetchall()
-        return [self._token_row(r) for r in rows]
+        return self._token_rows(select(Token).where(Token.name == name).order_by(Token.id))
 
     def update_token(self, token_id: int, fields: dict[str, Any]) -> bool:
-        """只允许改 scopes / monthly_limit / max_concurrent_stream / enabled。"""
         allowed = ("scopes", "monthly_limit", "max_concurrent_stream", "enabled")
-        sets: list[str] = []
-        values: list[Any] = []
-        for key in allowed:
-            if key not in fields:
-                continue
-            sets.append(f"{key} = ?")
-            values.append(fields[key])
-        if not sets:
+        changes = {k: v for k, v in fields.items() if k in allowed}
+        if not changes:
             return False
-        values.append(int(token_id))
-        with self._lock, self._connect() as conn:
-            cur = conn.execute(
-                f"UPDATE tokens SET {', '.join(sets)} WHERE id = ?",
-                values,
-            )
-            return cur.rowcount > 0
+        with self._lock, self._session() as s:
+            row = s.get(Token, int(token_id))
+            if row is None:
+                return False
+            for k, v in changes.items():
+                setattr(row, k, v)
+            return True
 
     def replace_token_secret(
         self,
@@ -397,84 +355,356 @@ class Store:
         business: str,
         max_concurrent_stream: int,
     ) -> None:
-        """引导 key 轮换时原位替换哈希。明文不进这个函数的落库字段。"""
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE tokens SET key_prefix = ?, key_hash = ?, scopes = ?, business = ?,"
-                " monthly_limit = NULL, max_concurrent_stream = ?, enabled = 1 WHERE id = ?",
-                (key_prefix, key_hash, scopes_json, business, int(max_concurrent_stream), int(token_id)),
-            )
+        with self._lock, self._session() as s:
+            row = s.get(Token, int(token_id))
+            if row is None:
+                return
+            row.key_prefix = key_prefix
+            row.key_hash = key_hash
+            row.scopes = scopes_json
+            row.business = business
+            row.monthly_limit = None
+            row.max_concurrent_stream = int(max_concurrent_stream)
+            row.enabled = 1
 
     def delete_token(self, token_id: int) -> bool:
-        with self._lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM tokens WHERE id = ?", (int(token_id),))
-            return cur.rowcount > 0
+        with self._lock, self._session() as s:
+            row = s.get(Token, int(token_id))
+            if row is None:
+                return False
+            s.delete(row)
+            # 用量记录属该令牌，删除时一并清理，避免孤儿数据（旧版遗留问题）。
+            s.execute(delete(TokenUsage).where(TokenUsage.token_id == int(token_id)))
+            return True
 
     def disable_tokens_by_name(self, name: str) -> int:
-        with self._lock, self._connect() as conn:
-            cur = conn.execute("UPDATE tokens SET enabled = 0 WHERE name = ?", (name,))
-            return int(cur.rowcount)
+        with self._lock, self._session() as s:
+            rows = s.execute(select(Token).where(Token.name == name)).scalars().all()
+            for row in rows:
+                row.enabled = 0
+            return len(rows)
 
     def token_count(self) -> int:
-        with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS n FROM tokens").fetchone()
-        return int(row["n"]) if row else 0
+        with self._session() as s:
+            n = s.execute(select(func.count(Token.id))).scalar_one()
+        return int(n or 0)
 
     def touch_tokens(self, items: list[tuple[int, int]]) -> None:
-        """批量写 last_used_at。items 是 (token_id, unix_ts)。单连接、单事务。"""
         if not items:
             return
-        with self._lock, self._connect() as conn:
-            conn.executemany(
-                "UPDATE tokens SET last_used_at = ? WHERE id = ?",
-                [(int(ts), int(token_id)) for token_id, ts in items],
-            )
+        with self._lock, self._session() as s:
+            for token_id, ts in items:
+                row = s.get(Token, int(token_id))
+                if row is not None:
+                    row.last_used_at = int(ts)
 
     def add_token_usage(self, token_id: int, capability: str, billing_month: str, amount: float = 1.0) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO token_usage (token_id, capability, billing_month, amount, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (int(token_id), capability, billing_month, float(amount), int(time.time())),
-            )
+        row = TokenUsage(
+            token_id=int(token_id),
+            capability=capability,
+            billing_month=billing_month,
+            amount=float(amount),
+            created_at=int(time.time()),
+        )
+        with self._lock, self._session() as s:
+            s.add(row)
 
     def token_used(self, token_id: int, billing_month: str) -> float:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) AS total FROM token_usage"
-                " WHERE token_id = ? AND billing_month = ?",
-                (int(token_id), billing_month),
-            ).fetchone()
-        return float(row["total"]) if row else 0.0
+        with self._session() as s:
+            total = s.execute(
+                select(func.coalesce(func.sum(TokenUsage.amount), 0.0)).where(
+                    TokenUsage.token_id == int(token_id),
+                    TokenUsage.billing_month == billing_month,
+                )
+            ).scalar_one()
+        return float(total or 0.0)
 
     def token_usage_by_token(self, billing_month: str) -> dict[int, float]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT token_id, COALESCE(SUM(amount), 0) AS total FROM token_usage"
-                " WHERE billing_month = ? GROUP BY token_id",
-                (billing_month,),
-            ).fetchall()
-        return {int(r["token_id"]): float(r["total"]) for r in rows}
+        with self._session() as s:
+            rows = s.execute(
+                select(TokenUsage.token_id, func.coalesce(func.sum(TokenUsage.amount), 0.0))
+                .where(TokenUsage.billing_month == billing_month)
+                .group_by(TokenUsage.token_id)
+            ).all()
+        return {int(r[0]): float(r[1] or 0.0) for r in rows}
 
-    def checkpoint(self) -> None:
-        """把 WAL 收进主库，便于测试直接 grep 数据库文件。"""
-        with self._lock, self._connect() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # -- 配置（入数据库）---------------------------------------------------
+    def load_config(self) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        """返回 (settings_dict, providers_raw_list)；库里没有配置时 None。"""
+        with self._session() as s:
+            setting = s.get(Setting, "settings")
+            if setting is None:
+                return None
+            settings = json.loads(setting.value)
+            rows = s.execute(select(ProviderConfig).order_by(ProviderConfig.position, ProviderConfig.name)).scalars().all()
+            providers = [
+                {
+                    "name": r.name,
+                    "type": r.type,
+                    "enabled": bool(r.enabled),
+                    "priority": int(r.priority),
+                    "weight": float(r.weight),
+                    "capabilities": json.loads(r.capabilities),
+                    "quota": json.loads(r.quota),
+                    "secrets": r.secrets_ref,
+                    "options": json.loads(r.options),
+                }
+                for r in rows
+            ]
+        return settings, providers
+
+    def save_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> None:
+        """整体覆盖配置并自增版本号（页面每次保存都调用）。"""
+        with self._lock, self._session() as s:
+            s.execute(delete(ProviderConfig))
+            s.merge(Setting(key="settings", value=json.dumps(settings, ensure_ascii=False)))
+            for idx, p in enumerate(providers):
+                s.add(
+                    ProviderConfig(
+                        name=str(p["name"]),
+                        position=int(p.get("position", idx)),
+                        type=str(p["type"]),
+                        enabled=1 if p.get("enabled", True) else 0,
+                        priority=int(p.get("priority", 100)),
+                        weight=float(p.get("weight", 1.0)),
+                        capabilities=json.dumps(list(p.get("capabilities", [])), ensure_ascii=False),
+                        quota=json.dumps(dict(p.get("quota", {})), ensure_ascii=False),
+                        secrets_ref=(str(p["secrets"]) if p.get("secrets") else None),
+                        options=json.dumps(dict(p.get("options", {})), ensure_ascii=False),
+                    )
+                )
+            self._bump_version_locked(s)
 
     @staticmethod
-    def _token_row(row: sqlite3.Row) -> dict[str, Any]:
-        scopes = json.loads(row["scopes"]) if row["scopes"] else []
-        limit = row["monthly_limit"]
+    def _bump_version_locked(s: Session) -> int:
+        row = s.get(ConfigMeta, "revision")
+        if row is None:
+            row = ConfigMeta(key="revision", value=1)
+            s.add(row)
+        else:
+            row.value = int(row.value) + 1
+        return int(row.value)
+
+    def config_version(self) -> int:
+        with self._session() as s:
+            row = s.get(ConfigMeta, "revision")
+            return int(row.value) if row is not None else 0
+
+    def bump_config_version(self) -> int:
+        with self._lock, self._session() as s:
+            return self._bump_version_locked(s)
+
+    def touch_config_version(self, version: int) -> None:
+        """外部（seed）写库后同步内存里的 last-seen 版本，避免误触发重载。"""
+        self._config_seen_version = int(version)
+
+    # -- 管理面用户 / 会话 --------------------------------------------------
+    def list_admin_users(self) -> list[dict[str, Any]]:
+        from .orm import AdminUser
+
+        with self._session() as s:
+            rows = s.execute(select(AdminUser).order_by(AdminUser.username)).scalars().all()
+        return [
+            {
+                "username": r.username,
+                "created_at": int(r.created_at),
+                "must_change": bool(r.must_change),
+            }
+            for r in rows
+        ]
+
+    def get_admin_user(self, username: str) -> dict[str, Any] | None:
+        from .orm import AdminUser
+
+        with self._session() as s:
+            r = s.get(AdminUser, str(username))
+            if r is None:
+                return None
+            return {
+                "username": r.username,
+                "password_hash": r.password_hash,
+                "created_at": int(r.created_at),
+                "must_change": bool(r.must_change),
+            }
+
+    def upsert_admin_user(self, username: str, password_hash: str, *, must_change: bool = False) -> None:
+        from .orm import AdminUser
+
+        with self._lock, self._session() as s:
+            row = s.get(AdminUser, str(username))
+            if row is None:
+                s.add(
+                    AdminUser(
+                        username=str(username),
+                        password_hash=password_hash,
+                        created_at=int(time.time()),
+                        must_change=1 if must_change else 0,
+                    )
+                )
+            else:
+                row.password_hash = password_hash
+                row.must_change = 1 if must_change else 0
+
+    def delete_admin_user(self, username: str) -> bool:
+        from .orm import AdminUser, AdminSession
+
+        with self._lock, self._session() as s:
+            row = s.get(AdminUser, str(username))
+            if row is None:
+                return False
+            s.delete(row)
+            s.execute(delete(AdminSession).where(AdminSession.username == str(username)))
+            return True
+
+    def create_session(self, token: str, username: str, expires_at: int) -> None:
+        from .orm import AdminSession
+
+        with self._lock, self._session() as s:
+            s.add(
+                AdminSession(
+                    token=str(token),
+                    username=str(username),
+                    expires_at=int(expires_at),
+                    created_at=int(time.time()),
+                )
+            )
+
+    def get_session(self, token: str) -> dict[str, Any] | None:
+        from .orm import AdminSession
+
+        with self._session() as s:
+            r = s.get(AdminSession, str(token))
+            if r is None:
+                return None
+            return {"token": r.token, "username": r.username, "expires_at": int(r.expires_at)}
+
+    def delete_session(self, token: str) -> None:
+        from .orm import AdminSession
+
+        with self._lock, self._session() as s:
+            r = s.get(AdminSession, str(token))
+            if r is not None:
+                s.delete(r)
+
+    def delete_expired_sessions(self, *, now: int | None = None) -> int:
+        from .orm import AdminSession
+
+        now = int(now if now is not None else time.time())
+        with self._lock, self._session() as s:
+            return int(s.execute(delete(AdminSession).where(AdminSession.expires_at <= now)).rowcount or 0)
+
+    # -- 审计日志 + schema 版本 ---------------------------------------------
+    def append_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        outcome: str,
+        target: str | None = None,
+        detail: dict[str, Any] | None = None,
+        ip: str | None = None,
+        created_at: int | None = None,
+    ) -> None:
+        from .orm import AuditLog
+
+        row = AuditLog(
+            created_at=int(created_at if created_at is not None else time.time()),
+            actor=str(actor)[:64],
+            action=str(action)[:64],
+            outcome=str(outcome)[:16],
+            target=None if target is None else str(target)[:128],
+            detail=json.dumps(detail, ensure_ascii=False) if detail else None,
+            ip=None if ip is None else str(ip)[:64],
+        )
+        with self._lock, self._session() as s:
+            s.add(row)
+
+    def query_audit(
+        self,
+        *,
+        limit: int = 50,
+        actor: str | None = None,
+        action: str | None = None,
+        since: int | None = None,
+    ) -> list[dict[str, Any]]:
+        from .orm import AuditLog
+
+        stmt = select(AuditLog).order_by(AuditLog.id.desc()).limit(int(limit))
+        if actor:
+            stmt = stmt.where(AuditLog.actor == actor)
+        if action:
+            stmt = stmt.where(AuditLog.action == action)
+        if since is not None:
+            stmt = stmt.where(AuditLog.created_at >= int(since))
+        with self._session() as s:
+            rows = s.execute(stmt).scalars().all()
+        return [
+            {
+                "id": int(r.id),
+                "created_at": int(r.created_at),
+                "actor": r.actor,
+                "action": r.action,
+                "outcome": r.outcome,
+                "target": r.target,
+                "detail": r.detail,
+                "ip": r.ip,
+            }
+            for r in rows
+        ]
+
+    def purge_audit(self, *, before: int) -> int:
+        """清理指定时间之前的审计日志，返回删除条数（日志保留策略核心）。"""
+        from .orm import AuditLog
+
+        with self._lock, self._session() as s:
+            return int(s.execute(delete(AuditLog).where(AuditLog.created_at < int(before))).rowcount or 0)
+
+    def set_schema_version(self, version: int) -> None:
+        from .orm import SchemaVersion
+
+        with self._lock, self._session() as s:
+            row = s.get(SchemaVersion, "schema")
+            if row is None:
+                s.add(SchemaVersion(key="schema", version=int(version)))
+            else:
+                row.version = int(version)
+
+    def get_schema_version(self) -> int:
+        from .orm import SchemaVersion
+
+        with self._session() as s:
+            row = s.get(SchemaVersion, "schema")
+            return int(row.version) if row is not None else 0
+
+    # -- 维护 ---------------------------------------------------------------
+    def checkpoint(self) -> None:
+        """sqlite：把 WAL 收进主库；其余数据库无操作。"""
+        if not self.is_sqlite:
+            return
+        with self._lock:
+            with self._engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def dispose(self) -> None:
+        self._engine.dispose()
+
+    @staticmethod
+    def _token_row(row: Token) -> dict[str, Any]:
+        scopes = json.loads(row.scopes) if row.scopes else []
+        limit = row.monthly_limit
         return {
-            "id": int(row["id"]),
-            "name": str(row["name"]),
-            "key_prefix": str(row["key_prefix"]),
-            "key_hash": str(row["key_hash"]),
+            "id": int(row.id),
+            "name": str(row.name),
+            "key_prefix": str(row.key_prefix),
+            "key_hash": str(row.key_hash),
             "scopes": list(scopes),
-            "business": str(row["business"]),
+            "business": str(row.business),
             "monthly_limit": None if limit is None else int(limit),
-            "max_concurrent_stream": int(row["max_concurrent_stream"]),
-            "enabled": bool(row["enabled"]),
-            "created_at": int(row["created_at"]),
-            "last_used_at": None if row["last_used_at"] is None else int(row["last_used_at"]),
+            "max_concurrent_stream": int(row.max_concurrent_stream),
+            "enabled": bool(row.enabled),
+            "created_at": int(row.created_at),
+            "last_used_at": None if row.last_used_at is None else int(row.last_used_at),
         }
+
+
+__all__ = ["Store", "UsageRecordView", "normalize_database_url", "database_url_from_env"]

@@ -1,0 +1,48 @@
+# 验收测试镜像：与 CI 同构的 Linux 环境，Windows 本机以 docker run 跑测试为准。
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
+
+# 轻量 curl 替身：仅覆盖测试 _curl 用到的参数，避免 apt 拉 curl 依赖在弱网卡住。
+RUN printf '%s\n' \
+  '#!/usr/bin/env python3' \
+  'import sys, urllib.request, urllib.error, uuid' \
+  'a=sys.argv[1:]; url=None; method="GET"; headers={}; data=None; code_fmt=None; multipart=[]' \
+  'i=0' \
+  'while i<len(a):' \
+  '  x=a[i]' \
+  '  if x in ("-sS","-s","-k"): i+=1; continue' \
+  '  if x=="-w": code_fmt=a[i+1]; i+=2; continue' \
+  '  if x=="-X": method=a[i+1]; i+=2; continue' \
+  '  if x=="-H":' \
+  '    k,v=a[i+1].split(":",1); headers[k.strip()]=v.strip(); i+=2; continue' \
+  '  if x=="-d": data=a[i+1].encode(); i+=2; continue' \
+  '  if x=="-F":' \
+  '    spec=a[i+1]; i+=2; name,_,rest=spec.partition("=")' \
+  '    if rest.startswith("@"):' \
+  '      fpath,_,ctype=rest[1:].partition(";")' \
+  '      ctype=ctype.split("=",1)[1] if "=" in ctype else "application/octet-stream"' \
+  '      multipart.append((name,fpath,ctype)); continue' \
+  '    data=rest.encode(); continue' \
+  '  url=x; i+=1' \
+  'if multipart:' \
+  '  b="----curlshim"+uuid.uuid4().hex; body=b""' \
+  '  for nm,fp,ct in multipart:' \
+  '    body+=("--"+b+chr(13)+chr(10)).encode()' \
+  '    body+=("Content-Disposition: form-data; name=\""+nm+"\"; filename=\"f\""+chr(13)+chr(10)).encode()' \
+  '    body+=("Content-Type: "+ct+chr(13)+chr(10)+chr(13)+chr(10)).encode()' \
+  '    body+=open(fp,"rb").read()+chr(13).encode()+chr(10).encode()' \
+  '  body+=("--"+b+"--"+chr(13)+chr(10)).encode()' \
+  '  headers["Content-Type"]="multipart/form-data; boundary="+b; data=body' \
+  'req=urllib.request.Request(url, data=data, headers=headers, method=method)' \
+  'try:' \
+  '  with urllib.request.urlopen(req, timeout=15) as r: out=r.read().decode(errors="replace"); c=r.status' \
+  'except urllib.error.HTTPError as e: out=e.read().decode(errors="replace"); c=e.code' \
+  'sys.stdout.write(out)' \
+  'if code_fmt: sys.stdout.write(chr(10)+"HTTP_STATUS:"+str(c)+chr(10))' \
+  > /usr/local/bin/curl && chmod +x /usr/local/bin/curl
+
+COPY . .
+CMD ["sh", "-c", "mkdir -p data && alembic upgrade head && pytest -q"]

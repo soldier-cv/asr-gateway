@@ -1,0 +1,137 @@
+"""管理面鉴权：用户名 + 口令登录 + 服务端会话。
+
+与数据面（tokens 表 / X-API-Key）完全独立：
+    * 用户名与口令哈希存在 admin_users 表；
+    * 登录后发一枚随机会话 token 存 admin_sessions 表（服务端持有，Cookie 仅存 token）；
+    * 首次启动若没有任何管理员，按环境变量初始化（ADMIN_USERNAME / ADMIN_PASSWORD），
+      未提供则用默认 admin，并把随机口令写入 secrets/admin_initial_password（权限 600）。
+
+口令哈希用 PBKDF2-HMAC-SHA256（标准库），比对用 hmac.compare_digest。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+from .db import Store
+from .errors import Unauthorized
+
+SESSION_COOKIE = "asr_admin_session"
+ENV_ADMIN_USER = "ADMIN_USERNAME"
+ENV_ADMIN_PASSWORD = "ADMIN_PASSWORD"
+DEFAULT_ADMIN_USER = "admin"
+SESSION_TTL_SECONDS = 8 * 3600
+_PBKDF2_ROUNDS = 200_000
+
+
+# --------------------------------------------------------------------------- #
+# 口令哈希（慢哈希，对抗字典攻击）
+# --------------------------------------------------------------------------- #
+def hash_password(raw: str, *, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", raw.encode("utf-8"), salt, _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(raw: str, encoded: str) -> bool:
+    try:
+        algo, rounds, salt_hex, digest_hex = encoded.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", raw.encode("utf-8"), bytes.fromhex(salt_hex), int(rounds)
+        )
+        return hmac.compare_digest(candidate.hex(), digest_hex)
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# 管理员服务
+# --------------------------------------------------------------------------- #
+class AdminService:
+    def __init__(self, store: Store, *, initial_password_path: str | Path | None = None) -> None:
+        self.store = store
+        self.initial_password_path = Path(initial_password_path or "secrets/admin_initial_password")
+
+    # -- 首次初始化 ---------------------------------------------------------
+    def bootstrap_if_empty(self) -> bool:
+        """没有任何管理员时初始化一个。返回是否创建了管理员。"""
+        if self.store.list_admin_users():
+            return False
+        user = os.environ.get(ENV_ADMIN_USER, "").strip() or DEFAULT_ADMIN_USER
+        password = os.environ.get(ENV_ADMIN_PASSWORD, "").strip()
+        generated = not password
+        if not password:
+            password = secrets.token_urlsafe(18)
+        self.store.upsert_admin_user(user, hash_password(password), must_change=generated)
+        if generated:
+            self._write_initial_password(user, password)
+        return True
+
+    def _write_initial_password(self, username: str, password: str) -> None:
+        target = self.initial_password_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = f"username: {username}\npassword: {password}\n首次登录后请立即修改口令。\n"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, content.encode("utf-8"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+
+    # -- 登录 / 会话 --------------------------------------------------------
+    def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
+        user = self.store.get_admin_user(username)
+        if user is None or not verify_password(password, user["password_hash"]):
+            return None
+        token = secrets.token_urlsafe(32)
+        expires = int(time.time()) + SESSION_TTL_SECONDS
+        self.store.create_session(token, username, expires)
+        return {"token": token, "username": username, "expires_at": expires, "must_change": user["must_change"]}
+
+    def validate_session(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        session = self.store.get_session(token)
+        if session is None:
+            return None
+        if int(session["expires_at"]) <= int(time.time()):
+            self.store.delete_session(token)
+            return None
+        return {"username": session["username"], "token": token}
+
+    def logout(self, token: str | None) -> None:
+        if token:
+            self.store.delete_session(token)
+
+    def change_password(self, username: str, old: str, new: str) -> bool:
+        user = self.store.get_admin_user(username)
+        if user is None or not verify_password(old, user["password_hash"]):
+            return False
+        if len(new) < 8:
+            raise Unauthorized("新口令至少需要 8 个字符")
+        self.store.upsert_admin_user(username, hash_password(new), must_change=False)
+        return True
+
+    # -- 管理接口 -----------------------------------------------------------
+    def list_users(self) -> list[dict[str, Any]]:
+        return self.store.list_admin_users()
+
+    def add_user(self, username: str, password: str) -> dict[str, Any]:
+        if not username or len(password) < 8:
+            raise Unauthorized("用户名非空且口令至少 8 个字符")
+        self.store.upsert_admin_user(username, hash_password(password), must_change=False)
+        return {"username": username, "created": True}
+
+    def remove_user(self, username: str) -> bool:
+        return self.store.delete_admin_user(username)

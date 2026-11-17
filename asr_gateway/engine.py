@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .apikeys import hash_api_key, verify_api_key
 from .config import ConfigManager, PoolConfig, default_config_path, load_dotenv
 from .db import Store
 from .providers import ProviderRegistry
@@ -19,7 +18,7 @@ from .quota import QuotaManager
 from .reconcile import Reconciler
 from .router import Router
 from .service import ASRService
-from .tokens import Permit, TokenService, legacy_key_matches, resolve_admin_token
+from .tokens import Permit, TokenService, resolve_admin_token
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +36,22 @@ class Engine:
     ) -> None:
         if env is None:
             load_dotenv(Path(".env"))
-        self.config = ConfigManager(config_path or default_config_path(), env=env)
-        pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
-        self.store = Store(db_path or pool.settings.database_path)
+        # 存储先行：配置入数据库后，ConfigManager 需要 Store 才能读写权威配置。
+        # db_path 未显式指定时，用内置默认路径（避免先加载配置再建库的循环依赖）。
+        from .defaults import DEFAULT_SETTINGS_RAW
+
+        engine_db_path = db_path or DEFAULT_SETTINGS_RAW["database_path"]
+        self.store = Store(engine_db_path)
         self.store.init_schema()
+        self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)
+        pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
         self.tokens = TokenService(self.store)
+        # 管理面：用户名+口令 + 会话（与数据面令牌完全独立）
+        from .admin_auth import AdminService
+
+        self.admins = AdminService(self.store)
+        self.admins.bootstrap_if_empty()
+        # ADMIN_TOKEN 保留为兼容/引导凭证：仅在没有配置时使用文件生成。
         self.admin_token = resolve_admin_token(admin_token_path or Path("secrets") / "admin_token")
         self.quota = QuotaManager(self.store, self.config)
         self.registry = ProviderRegistry()
@@ -62,33 +72,24 @@ class Engine:
         raw = os.environ.get(ENV_API_KEY)
         if not raw:
             return
-        self.store.add_api_key("env-bootstrap", hash_api_key(raw))
-        # 数据面只认 tokens。引导 key 同步成全能力、不限额的一枚令牌，旧测试与首次部署才能继续调用。
+        # 唯一真相源是 tokens 表：引导 key 同步成一枚全能力、不限额令牌即可。
         self.tokens.sync_bootstrap(raw)
         logger.info("已从环境变量 %s 引导网关 API Key（库内只存 sha256）", ENV_API_KEY)
 
     def has_api_keys(self) -> bool:
-        return bool(self.store.enabled_key_hashes())
+        """是否已有可用凭证（统一看 tokens 表，无独立 api_keys 表）。"""
+        return self.tokens.has_tokens()
 
     def authorize(self, raw_key: str | None) -> bool:
-        """校验旧式 api_keys。库内没有任何 key 时**默认拒绝**（不是默认放行）。
+        """兼容入口：校验凭证是否在 tokens 表且启用（默认拒绝）。
 
-        数据面三个调用接口不走这里，走 ``authorize_call``（tokens 表）。
-        这里留给 CLI / 既有单测，避免引导 key 的哈希语义被改掉。
+        数据面实际走 ``authorize_call``（带 scope/额度）。这里供 CLI / 脚本做
+        简单「这把 key 能不能用」判断，唯一真相源仍是 tokens 表。
         """
-        pairs = self.store.enabled_key_hashes()
-        if not pairs:
-            return False
         if not raw_key:
             return False
-        matched = verify_api_key(raw_key, [h for _, h in pairs])
-        if matched is None:
-            return False
-        for key_id, key_hash in pairs:
-            if key_hash == matched:
-                self.store.touch_api_key(key_id)
-                break
-        return True
+        row = self.tokens.match(raw_key)
+        return bool(row and row.get("enabled"))
 
     def authorize_call(self, raw_key: str | None, capability: str | None) -> Permit:
         """数据面鉴权。capability 为 short / file / stream；None 表示只读用量。"""
@@ -99,12 +100,10 @@ class Engine:
         return self.tokens.match(raw_key) is not None
 
     def is_agent_credential(self, raw_key: str | None) -> bool:
-        """这把明文是不是 agent 侧凭证（令牌或旧式 key）。管理面一律 403。"""
+        """这把明文是不是 agent 侧调用凭证（tokens 表）。管理面一律 403。"""
         if not raw_key:
             return False
-        if self.tokens.match(raw_key) is not None:
-            return True
-        return legacy_key_matches(self.store, raw_key)
+        return self.tokens.match(raw_key) is not None
 
     # ------------------------------------------------------------------ #
     # 配置热重载
@@ -131,10 +130,45 @@ class Engine:
     def snapshot(self) -> PoolConfig:
         return self.config.snapshot()
 
+    # ------------------------------------------------------------------ #
+    # 配置管理（页面）
+    # ------------------------------------------------------------------ #
+    def get_config(self) -> dict[str, Any]:
+        """返回当前配置的原始 dict（settings + providers），供配置面板回显。"""
+        from .config import pool_to_raw
+
+        settings_raw, providers_raw = self.config.raw_config()
+        return {
+            "settings": settings_raw,
+            "providers": providers_raw,
+            "revision": self.config.snapshot().revision,
+            "config_version": self.store.config_version(),
+            "source": str(self.config.path),
+        }
+
+    def update_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> dict[str, Any]:
+        """页面保存配置：校验 → 落库 → 立即重建适配器生效。"""
+        pool = self.config.save_raw_config(settings, providers)
+        self.registry.sync(list(pool.providers), pool.settings)
+        self.config.last_error = None
+        return self.get_config()
+
+    async def probe_provider(self, name: str) -> dict[str, Any]:
+        """账号池一键测活：找到 spec → 取适配器 → probe（非计费）。"""
+        from .errors import NotFound
+
+        pool = self.config.snapshot()
+        spec = pool.find(name)
+        if spec is None:
+            raise NotFound(f"账号 {name} 不存在")
+        provider = self.registry.get(spec, pool.settings)
+        return await provider.probe()
+
     async def aclose(self) -> None:
         self.tokens.close()
         await self.reconciler.stop()
         await self.registry.aclose()
+        self.store.dispose()
 
     def health(self) -> dict[str, Any]:
         from . import __version__
@@ -157,7 +191,7 @@ class Engine:
             "status": "ok",
             "version": __version__,
             "config": {
-                "source": str(pool.source_path),
+                "source": pool.source_path.name,  # 不对外暴露绝对文件路径
                 "revision": pool.revision,
                 "reload_count": self.config.reload_count,
                 "last_error": self.config.last_error,

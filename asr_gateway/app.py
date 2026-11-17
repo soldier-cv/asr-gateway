@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import logging
 import signal
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import Depends, FastAPI, File, Form, Header, Request, UploadFile, WebSocket
+from fastapi import Cookie, Depends, FastAPI, File, Form, Header, Request, UploadFile, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -29,6 +30,7 @@ from . import __version__
 from .engine import Engine, get_engine, set_engine
 from .errors import BadRequest, ErrorCode, Forbidden, GatewayError, NotFound, Unauthorized
 from .tokens import parse_bearer, parse_create, parse_patch, secret_equal
+from .admin_auth import SESSION_COOKIE
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +44,19 @@ class _Call:
     permit: Any
 
 
-def _usage_payload(engine: Engine) -> dict[str, Any]:
+def _usage_payload(engine: Engine, *, token_id: int | None = None) -> dict[str, Any]:
+    """用量报表。厂商额度是池级聚合信息；令牌/业务明细按调用者收敛，避免越权。
+
+    ``token_id`` 为 None（管理面）时返回全部令牌；数据面调用传入自身 token_id，
+    只回自己的令牌行与所属业务，防止任意令牌枚举他人名称/前缀/额度。
+    """
     report = engine.service.usage_report()
-    report.update(engine.tokens.usage_view())
+    view = engine.tokens.usage_view()
+    if token_id is not None:
+        view["tokens"] = [t for t in view.get("tokens", []) if t.get("id") == token_id]
+        mine = {t.get("business") for t in view["tokens"]}
+        view["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine]
+    report.update(view)
     return report
 
 
@@ -63,6 +75,13 @@ def create_app(
         settings = engine.snapshot().settings
         if start_reconciler and settings.reconcile.enabled:
             engine.reconciler.start()
+        # 日志保留策略：启动时清理过期审计日志
+        if settings.audit_retention_days > 0:
+            cutoff = int(time.time()) - settings.audit_retention_days * 86400
+            try:
+                engine.store.purge_audit(before=cutoff)
+            except Exception:  # noqa: BLE001
+                logger.debug("清理过期审计日志失败", exc_info=True)
         # SIGHUP → 立即重载 providers.yaml（也可靠每请求 mtime 检测）
         try:
             import asyncio
@@ -87,6 +106,52 @@ def create_app(
     )
 
     # ------------------------------------------------------------------ #
+    # 中间件：安全响应头 + 请求日志（访问日志，补上原先缺失的请求日志）
+    # ------------------------------------------------------------------ #
+    @app.middleware("http")
+    async def _security_and_access_log(request: Request, call_next: Any):
+        started = time.monotonic()
+        response = await call_next(request)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        client = request.client.host if request.client else "-"
+        logger.info(
+            "access method=%s path=%s status=%s ms=%s ip=%s",
+            request.method, request.url.path, response.status_code, elapsed_ms, client,
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+        )
+        return response
+
+    def _audit(
+        request: Request,
+        engine: Engine,
+        action: str,
+        *,
+        outcome: str = "ok",
+        target: str | None = None,
+        detail: dict[str, Any] | None = None,
+        actor: str | None = None,
+    ) -> None:
+        """记录安全审计事件（落库）。失败不影响主流程。"""
+        try:
+            session = getattr(request.state, "admin_username", None)
+            engine.store.append_audit(
+                actor=actor or session or "system",
+                action=action,
+                outcome=outcome,
+                target=target,
+                detail=detail,
+                ip=request.client.host if request.client else None,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("写审计日志失败", exc_info=True)
+
+    # ------------------------------------------------------------------ #
     # 依赖：鉴权 + 配置热重载
     # ------------------------------------------------------------------ #
     def _engine(request: Request) -> Engine:
@@ -97,29 +162,56 @@ def create_app(
         return engine
 
     def require_capability(capability: str | None):
-        """数据面依赖：令牌校验链。管理令牌不能从这里进来。"""
+        """数据面依赖：只认调用方令牌（X-API-Key 或 Bearer）。管理与会话凭证一律不认。
+
+        这是「填个地址 + 一个 Key 就能调用」的极简模式：Key 可为
+        ``X-API-Key: <key>`` 或 ``Authorization: Bearer <key>``。校验链只查 tokens 表。
+        """
 
         async def dependency(
             request: Request,
             x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
+            authorization: str | None = Header(default=None),
         ) -> _Call:
             engine = _engine(request)
-            permit = engine.authorize_call(x_api_key, capability)
+            bearer = parse_bearer(authorization)
+            raw_key = x_api_key or bearer
+            permit = engine.authorize_call(raw_key, capability)
             return _Call(engine=engine, permit=permit)
 
         return dependency
+
+    async def _admin_authenticated(
+        engine: Engine,
+        request: Request,
+        authorization: str | None,
+        x_api_key: str | None,
+        session_token: str | None,
+    ) -> bool:
+        """管理面判定：会话 Cookie 优先；否则兼容静态管理令牌。数据面凭证一律拒绝。"""
+        # 数据面凭证出现在管理请求里 = 明确越权，403
+        if engine.is_agent_credential(x_api_key):
+            raise Forbidden("agent 令牌不能访问管理接口")
+        # 1) 服务端会话（用户名+口令登录后下发）
+        if session_token and engine.admins.validate_session(session_token):
+            return True
+        bearer = parse_bearer(authorization)
+        if engine.is_agent_credential(bearer):
+            raise Forbidden("agent 令牌不能访问管理接口")
+        # 2) 兼容：静态管理令牌（引导/CI 用）
+        if bearer and secret_equal(bearer, engine.admin_token):
+            return True
+        return False
 
     async def require_admin(
         request: Request,
         authorization: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> Engine:
-        """管理面。agent 凭证（头或 Bearer）一律 403，没有管理令牌则 401。"""
+        """管理面：会话 Cookie 或兼容管理令牌；数据面凭证一律 403，未认证 401。"""
         engine = _engine(request)
-        bearer = parse_bearer(authorization)
-        if engine.is_agent_credential(x_api_key) or engine.is_agent_credential(bearer):
-            raise Forbidden("agent 令牌不能访问管理接口")
-        if bearer and secret_equal(bearer, engine.admin_token):
+        if await _admin_authenticated(engine, request, authorization, x_api_key, session_token):
             return engine
         raise Unauthorized("缺少或无效的管理令牌（请求头 Authorization: Bearer）")
 
@@ -161,17 +253,28 @@ def create_app(
         request: Request,
         x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
         authorization: str | None = Header(default=None),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> dict[str, Any]:
         engine = _engine(request)
         bearer = parse_bearer(authorization)
-        # 控制台只带管理令牌。带了 Authorization 且没有 agent key 时，按管理令牌判断。
-        if authorization and not x_api_key:
-            if bearer and secret_equal(bearer, engine.admin_token) and not engine.is_agent_credential(bearer):
+        # 1) 管理面：会话 Cookie 或静态管理令牌（无 X-API-Key 时）
+        if not x_api_key:
+            is_admin_session = bool(session_token and engine.admins.validate_session(session_token))
+            is_admin_token = bool(
+                bearer
+                and secret_equal(bearer, engine.admin_token)
+                and not engine.is_agent_credential(bearer)
+            )
+            if is_admin_session or is_admin_token:
                 return _usage_payload(engine)
-            raise Unauthorized("缺少或无效的管理令牌（请求头 Authorization: Bearer）")
-        permit = engine.authorize_call(x_api_key, None)
+            # 带了 Authorization 但不是管理令牌：按数据面 Bearer Key 处理，
+            # 由下面的 authorize_call 决定 200（有效令牌）还是 401（无效）。
+        # 2) 数据面：X-API-Key 或 Bearer 当作调用方令牌，只看自己的明细
+        raw_key = x_api_key or bearer
+        permit = engine.authorize_call(raw_key, None)
         try:
-            return _usage_payload(engine)
+            token_id = getattr(permit, "token_id", None)
+            return _usage_payload(engine, token_id=token_id)
         finally:
             permit.release()
             permit.release_stream()
@@ -272,11 +375,99 @@ def create_app(
         )
 
     # ------------------------------------------------------------------ #
+    # 管理面登录（用户名 + 口令 → 服务端会话 Cookie）
+    # ------------------------------------------------------------------ #
+    @app.post("/admin/api/login")
+    async def admin_login(request: Request, engine: Engine = Depends(_engine)) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        username = str(body.get("username", "")).strip()
+        password = str(body.get("password", ""))
+        session = engine.admins.authenticate(username, password)
+        if session is None:
+            _audit(request, engine, "login", outcome="denied", target=username, actor=username or "anonymous")
+            raise Unauthorized("用户名或口令错误")
+        request.state.admin_username = session["username"]
+        _audit(request, engine, "login", target=session["username"], actor=session["username"])
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "username": session["username"],
+                "must_change": session["must_change"],
+                "expires_at": session["expires_at"],
+            }
+        )
+        resp.set_cookie(
+            SESSION_COOKIE,
+            session["token"],
+            max_age=int(session["expires_at"]) - int(__import__("time").time()),
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return resp
+
+    @app.post("/admin/api/logout")
+    async def admin_logout(
+        request: Request,
+        engine: Engine = Depends(_engine),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+    ) -> JSONResponse:
+        engine.admins.logout(session_token)
+        engine.store.delete_expired_sessions()
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(SESSION_COOKIE, path="/")
+        return resp
+
+    @app.get("/admin/api/me")
+    async def admin_me(
+        request: Request,
+        engine: Engine = Depends(_engine),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+    ) -> dict[str, Any]:
+        session = engine.admins.validate_session(session_token)
+        if session is None:
+            raise Unauthorized("未登录或会话已过期")
+        return {"username": session["username"]}
+
+    @app.post("/admin/api/password")
+    async def admin_change_password(
+        request: Request,
+        engine: Engine = Depends(require_admin),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+    ) -> dict[str, Any]:
+        session = engine.admins.validate_session(session_token)
+        username = session["username"] if session else ""
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        old = str(body.get("old_password", ""))
+        new = str(body.get("new_password", ""))
+        if not engine.admins.change_password(username, old, new):
+            _audit(request, engine, "password.change", outcome="denied", actor=username or "unknown")
+            raise Unauthorized("原口令错误")
+        _audit(request, engine, "password.change", actor=username)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ #
     # 管理面（与 agent 令牌隔离）
     # ------------------------------------------------------------------ #
     @app.get("/admin/api/tokens")
-    async def list_tokens(engine: Engine = Depends(require_admin)) -> dict[str, Any]:
-        return {"tokens": engine.tokens.usage_view()["tokens"]}
+    async def list_tokens(
+        request: Request,
+        engine: Engine = Depends(require_admin),
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        tokens = engine.tokens.usage_view()["tokens"]
+        total = len(tokens)
+        page = tokens[max(0, offset): max(0, offset) + min(max(limit, 1), 500)]
+        return {"tokens": page, "total": total, "limit": limit, "offset": offset}
 
     @app.post("/admin/api/tokens")
     async def create_token(request: Request, engine: Engine = Depends(require_admin)) -> JSONResponse:
@@ -285,6 +476,7 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise BadRequest("请求体不是合法 JSON") from exc
         created = engine.tokens.issue(**parse_create(body))
+        _audit(request, engine, "token.create", target=created["name"], detail={"id": created["id"]})
         return JSONResponse(created, status_code=201)
 
     @app.patch("/admin/api/tokens/{token_id}")
@@ -300,13 +492,77 @@ def create_app(
         updated = engine.tokens.update(token_id, parse_patch(body))
         if updated is None:
             raise NotFound("令牌不存在")
+        _audit(request, engine, "token.update", target=updated["name"], detail={"id": token_id})
         return updated
 
     @app.delete("/admin/api/tokens/{token_id}")
-    async def delete_token(token_id: int, engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+    async def delete_token(
+        token_id: int, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
         if not engine.tokens.revoke(token_id):
             raise NotFound("令牌不存在")
+        _audit(request, engine, "token.revoke", target=str(token_id))
         return {"id": token_id, "revoked": True}
+
+    # ------------------------------------------------------------------ #
+    # 管理面：配置面板（供应商 + 全局设置，落库、热生效）
+    # ------------------------------------------------------------------ #
+    @app.get("/admin/api/config")
+    async def get_config(engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+        return engine.get_config()
+
+    @app.put("/admin/api/config")
+    async def put_config(request: Request, engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        settings = body.get("settings")
+        providers = body.get("providers")
+        if not isinstance(settings, dict) or not isinstance(providers, list):
+            raise BadRequest("必须提供 settings（对象）与 providers（数组）")
+        result = engine.update_config(settings, providers)
+        _audit(
+            request, engine, "config.save",
+            detail={"providers": len(providers), "policy": settings.get("on_quota_exhausted")},
+        )
+        return result
+
+    @app.post("/admin/api/providers/{name}/probe")
+    async def probe_provider(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        result = await engine.probe_provider(name)
+        _audit(request, engine, "provider.probe", target=name, outcome="ok" if result.get("ok") else "error")
+        return result
+
+    # ------------------------------------------------------------------ #
+    # 管理面：日志审计（查询 + 清理策略）
+    # ------------------------------------------------------------------ #
+    @app.get("/admin/api/audit")
+    async def get_audit(
+        request: Request,
+        engine: Engine = Depends(require_admin),
+        limit: int = 50,
+        actor: str | None = None,
+        action: str | None = None,
+    ) -> dict[str, Any]:
+        return {"items": engine.store.query_audit(limit=min(max(limit, 1), 500), actor=actor, action=action)}
+
+    @app.delete("/admin/api/audit")
+    async def purge_audit(
+        request: Request,
+        engine: Engine = Depends(require_admin),
+        retention_days: int = 30,
+    ) -> dict[str, Any]:
+        if retention_days < 1:
+            raise BadRequest("retention_days 至少为 1")
+        before = int(__import__("time").time()) - int(retention_days) * 86400
+        removed = engine.store.purge_audit(before=before)
+        _audit(request, engine, "audit.purge", detail={"retention_days": retention_days, "removed": removed})
+        return {"removed": removed, "retention_days": retention_days}
 
     # ------------------------------------------------------------------ #
     # 控制台（同进程静态页，请求自己带管理令牌）

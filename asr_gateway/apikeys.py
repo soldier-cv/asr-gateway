@@ -91,9 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             monthly_limit=args.monthly_limit,
             max_concurrent_stream=args.max_concurrent_stream,
         )
-        # 旧式 api_keys 表同步一份哈希，便于 `authorize()` 与停用命令按名称找到它。
-        # 数据面认的是 tokens 表里的同一枚哈希，明文只出现在下面这一次打印里。
-        store.add_api_key(args.name, hash_api_key(created["token"]))
+        # 唯一真相源是 tokens 表；明文只出现在下面这一次打印里。
         print(f"已发放令牌（name={args.name}，prefix={created['key_prefix']}）。明文只显示这一次，请立即保存：\n")
         print(f"  {created['token']}\n")
         print("使用方式：请求头  X-API-Key: <上面的明文>")

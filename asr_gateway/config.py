@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -165,6 +166,7 @@ class Settings:
     max_upload_mb: float = 100.0
     request_timeout_seconds: float = 60.0
     database_path: str = "data/asr_gateway.db"
+    audit_retention_days: int = 30  # 审计日志保留天数，<=0 表示不自动清理
     reconcile: ReconcileSettings = field(default_factory=ReconcileSettings)
 
     def quota_policy(self, biz: str) -> str:
@@ -289,6 +291,7 @@ def _parse_settings(raw: Any) -> Settings:
             raw.get("request_timeout_seconds", 60.0), field_name="request_timeout_seconds"
         ),
         database_path=str(raw.get("database_path", "data/asr_gateway.db")),
+        audit_retention_days=int(_as_number(raw.get("audit_retention_days", 30.0), field_name="audit_retention_days")),
         reconcile=reconcile,
     )
 
@@ -415,14 +418,11 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
     )
 
 
-def parse_config(text: str, *, source_path: Path, env: Mapping[str, str] | None = None) -> PoolConfig:
-    """把 providers.yaml 文本解析成 PoolConfig（纯函数，便于测试）。"""
+def parse_config_data(data: Mapping[str, Any], *, source_path: Path, env: Mapping[str, str] | None = None) -> PoolConfig:
+    """把已解析的配置 dict 校验成 PoolConfig（纯函数，DB 配置走这里）。"""
     env = os.environ if env is None else env
-    data = _load_yaml(text)
-    if data is None:
-        raise ConfigError(f"配置文件为空：{source_path}")
     if not isinstance(data, Mapping):
-        raise ConfigError("providers.yaml 顶层必须是 mapping（含 settings / providers）")
+        raise ConfigError("配置顶层必须是 mapping（含 settings / providers）")
     settings = _parse_settings(data.get("settings"))
     providers_raw = data.get("providers") or []
     if not isinstance(providers_raw, (list, tuple)):
@@ -438,35 +438,51 @@ def parse_config(text: str, *, source_path: Path, env: Mapping[str, str] | None 
     return PoolConfig(settings=settings, providers=providers, source_path=source_path)
 
 
+def parse_config(text: str, *, source_path: Path, env: Mapping[str, str] | None = None) -> PoolConfig:
+    """把 providers.yaml 文本解析成 PoolConfig（纯函数，便于测试）。"""
+    data = _load_yaml(text)
+    if data is None:
+        raise ConfigError(f"配置文件为空：{source_path}")
+    return parse_config_data(data, source_path=source_path, env=env)
+
+
 def _load_yaml(text: str) -> Any:
-    try:  # 优先用 PyYAML（若部署环境装了）
-        import yaml  # type: ignore
+    # PyYAML 是硬依赖：不再维护手写的迷你解析器，避免两套解析结果不一致。
+    import yaml  # type: ignore
 
-        return yaml.safe_load(text)
-    except ImportError:
-        from . import yamlmini
-
-        return yamlmini.loads(text)
+    return yaml.safe_load(text)
 
 
 # --------------------------------------------------------------------------- #
-# 配置管理器（热重载）
+# 配置管理器（数据库权威 + 文件/版本热重载）
 # --------------------------------------------------------------------------- #
 class ConfigManager:
-    """持有当前生效的 PoolConfig，支持「文件 mtime 变化」与 SIGHUP 触发的热重载。
+    """持有当前生效的 PoolConfig。
 
-    刻意不做后台轮询线程：在每次请求入口做一次 os.stat（微秒级），
-    既满足「改配置不重启即生效」，又不会多一个常驻任务。
-    重载失败时保留旧配置并记录 last_error —— 配置写错不应该把在线服务打挂。
+    配置源优先级：
+        1) Store 里的配置表（页面保存后写入，权威）；
+        2) providers.yaml 文件（首次启动的种子；文件 mtime 变化会重新导入库）；
+        3) 仓库内置默认配置（两者都没有时，保证开箱即用）。
+
+    热重载触发：文件 mtime 变化 / SIGHUP / 配置版本号变化（页面保存）。
+    重载失败保留旧配置并记录 last_error，坏配置不打挂在线服务。
     """
 
-    def __init__(self, path: str | Path, *, env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        env: Mapping[str, str] | None = None,
+        store: Any | None = None,
+    ) -> None:
         self.path = Path(path)
-        self._env = env
+        self._env = dict(env) if env is not None else None
+        self.store = store
         self._lock = threading.RLock()
         self._pool: PoolConfig | None = None
         self._stat: tuple[float, int] | None = None
         self._revision = 0
+        self._config_version = 0
         self.last_error: str | None = None
         self.last_error_at: float | None = None
         self.reload_count = 0
@@ -482,28 +498,103 @@ class ConfigManager:
         with self._lock:
             return self._load_locked()
 
-    def _load_locked(self) -> PoolConfig:
-        if not self.path.is_file():
-            raise ConfigError(
-                f"配置文件不存在：{self.path}（仓库根目录的 providers.yaml 是一份可直接改的样例）"
-            )
-        text = self.path.read_text(encoding="utf-8")
-        pool = parse_config(text, source_path=self.path, env=self._env)
-        self._revision += 1
-        pool = PoolConfig(
-            settings=pool.settings,
-            providers=pool.providers,
-            source_path=pool.source_path,
-            loaded_at=time.time(),
-            revision=self._revision,
+    def _raw_from_db(self) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        if self.store is None:
+            return None
+        return self.store.load_config()
+
+    def _seed_db_from_file(self) -> bool:
+        """把 providers.yaml 导入数据库作为初始配置。成功返回 True。"""
+        if self.store is None or not self.path.is_file():
+            return False
+        data = _load_yaml(self.path.read_text(encoding="utf-8"))
+        if data is None:
+            raise ConfigError(f"配置文件为空：{self.path}")
+        pool = parse_config_data(data, source_path=self.path, env=self._env)
+        settings_raw, providers_raw = pool_to_raw(pool)
+        self.store.save_config(settings_raw, providers_raw)
+        self._config_version = self.store.config_version()
+        return True
+
+    def _seed_db_from_default(self) -> bool:
+        """仓库内置默认配置（仅当文件与库都为空）。"""
+        if self.store is None:
+            return False
+        from .defaults import DEFAULT_SETTINGS_RAW, DEFAULT_PROVIDERS_RAW
+
+        self.store.save_config(
+            json.loads(json.dumps(DEFAULT_SETTINGS_RAW)),
+            json.loads(json.dumps(DEFAULT_PROVIDERS_RAW)),
         )
-        self._pool = pool
+        self._config_version = self.store.config_version()
+        return True
+
+    def _parse_raw(
+        self, settings_raw: dict[str, Any], providers_raw: list[dict[str, Any]], *, source: str
+    ) -> PoolConfig:
+        """把「原始 dict」按既有严格校验解析为 PoolConfig（复用全部校验逻辑）。"""
+        return parse_config_data(
+            {"settings": settings_raw, "providers": providers_raw},
+            source_path=Path(source),
+            env=self._env,
+        )
+
+    def _load_locked(self) -> PoolConfig:
+        settings_raw: dict[str, Any] | None = None
+        providers_raw: list[dict[str, Any]] | None = None
+        source = str(self.path)
+
+        # 1) 文件 mtime 变化 → 以文件为准重新导入库（兼容既有热重载语义）
+        current = self._stat_now()
+        file_changed = current is not None and current != self._stat
+        if file_changed and self.path.is_file():
+            try:
+                if self._seed_db_from_file():
+                    self._stat = current
+            except ConfigError:
+                raise  # 让 maybe_reload 捕获并保留旧配置
+
+        # 2) 从库读取权威配置
+        raw = self._raw_from_db()
+        if raw is not None and raw[0] is not None:
+            settings_raw, providers_raw = raw
+            self._config_version = self.store.config_version()
+        elif self.path.is_file():
+            # 无库（如离线 parse 单测）：直接从文件解析
+            text = self.path.read_text(encoding="utf-8")
+            pool = parse_config(text, source_path=self.path, env=self._env)
+            self._revision += 1
+            result = PoolConfig(
+                settings=pool.settings, providers=pool.providers, source_path=pool.source_path,
+                loaded_at=time.time(), revision=self._revision,
+            )
+            self._pool = result
+            self._stat = self._stat_now()
+            self.reload_count += 1
+            return result
+        else:
+            # 3) 库与文件皆空：用内置默认
+            self._seed_db_from_default()
+            raw = self._raw_from_db()
+            if raw is not None and raw[0] is not None:
+                settings_raw, providers_raw = raw
+
+        if settings_raw is None or providers_raw is None:
+            raise ConfigError("无法加载配置：数据库中无配置，且未提供 providers.yaml 或内置默认配置")
+
+        pool = self._parse_raw(settings_raw, providers_raw, source=source)
+        self._revision += 1
+        result = PoolConfig(
+            settings=pool.settings, providers=pool.providers, source_path=Path(source),
+            loaded_at=time.time(), revision=self._revision,
+        )
+        self._pool = result
         self._stat = self._stat_now()
         self.reload_count += 1
         logger.info(
-            "配置已加载（第 %s 次）：providers=%s", self._revision, [p.name for p in pool.providers]
+            "配置已加载（第 %s 次）：providers=%s", self._revision, [p.name for p in result.providers]
         )
-        return pool
+        return result
 
     def _stat_now(self) -> tuple[float, int] | None:
         try:
@@ -514,21 +605,21 @@ class ConfigManager:
 
     # -- 热重载 -------------------------------------------------------------
     def maybe_reload(self, *, force: bool = False) -> bool:
-        """检查文件是否变化，变化则重载。返回是否发生了重载。"""
+        """检查文件 mtime 或库版本号变化，变化则重载。返回是否发生重载。"""
         with self._lock:
             current = self._stat_now()
-            if current is None:
-                return False
-            if not force and self._pool is not None and current == self._stat:
+            db_version = self.store.config_version() if self.store is not None else self._config_version
+            version_changed = db_version != self._config_version
+            file_changed = current is not None and current != self._stat
+            if not force and self._pool is not None and not version_changed and not file_changed:
                 return False
             try:
                 self._load_locked()
                 return True
             except ConfigError as exc:
-                # 保留旧配置：坏配置不打挂在线服务
                 self.last_error = str(exc)
                 self.last_error_at = time.time()
-                self._stat = current  # 避免同一份坏配置反复重试刷日志
+                self._stat = current
                 logger.error("配置热重载失败，继续使用上一版配置：%s", exc)
                 return False
 
@@ -536,6 +627,76 @@ class ConfigManager:
         """SIGHUP 处理：强制下一次请求时重载。"""
         with self._lock:
             self._stat = None
+
+    # -- 页面配置写入 -------------------------------------------------------
+    def save_raw_config(self, settings_raw: dict[str, Any], providers_raw: list[dict[str, Any]]) -> PoolConfig:
+        """页面保存配置：先严格校验，再落库，再立即生效。返回新的 PoolConfig。"""
+        with self._lock:
+            if self.store is None:
+                raise ConfigError("当前无数据库存储，无法保存配置")
+            # 先校验（失败不落库）
+            pool = self._parse_raw(settings_raw, providers_raw, source=str(self.path))
+            self.store.save_config(settings_raw, providers_raw)
+            self._config_version = self.store.config_version()
+            self._revision += 1
+            result = PoolConfig(
+                settings=pool.settings, providers=pool.providers, source_path=Path(str(self.path)),
+                loaded_at=time.time(), revision=self._revision,
+            )
+            self._pool = result
+            self.reload_count += 1
+            self.last_error = None
+            return result
+
+    def raw_config(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """返回当前配置的原始 dict（供页面回显）。"""
+        with self._lock:
+            if self.store is not None:
+                raw = self.store.load_config()
+                if raw is not None and raw[0] is not None:
+                    return raw
+            return pool_to_raw(self.snapshot())
+
+
+def pool_to_raw(pool: PoolConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """把 PoolConfig 还原成可再次 parse 的原始 dict（保留 secrets 引用）。"""
+    s = pool.settings
+    settings_raw: dict[str, Any] = {
+        "on_quota_exhausted": s.on_quota_exhausted,
+        "on_quota_exhausted_by_biz": dict(s.on_quota_exhausted_by_biz),
+        "short_max_seconds": s.short_max_seconds,
+        "file_timeout_seconds": s.file_timeout_seconds,
+        "file_poll_interval_seconds": s.file_poll_interval_seconds,
+        "stream_idle_timeout_seconds": s.stream_idle_timeout_seconds,
+        "max_upload_mb": s.max_upload_mb,
+        "request_timeout_seconds": s.request_timeout_seconds,
+        "database_path": s.database_path,
+        "audit_retention_days": s.audit_retention_days,
+        "reconcile": {
+            "enabled": s.reconcile.enabled,
+            "interval_hours": s.reconcile.interval_hours,
+            "biz_map": dict(s.reconcile.biz_map),
+        },
+    }
+    providers_raw: list[dict[str, Any]] = []
+    for p in pool.providers:
+        quota: dict[str, Any] = {}
+        for biz, q in p.quota.items():
+            quota[biz] = {"unit": q.unit, "monthly": q.monthly, "unlimited": q.unlimited}
+        providers_raw.append(
+            {
+                "name": p.name,
+                "type": p.type,
+                "enabled": p.enabled,
+                "priority": p.priority,
+                "weight": p.weight,
+                "capabilities": sorted(p.capabilities),
+                "quota": quota,
+                "secrets": p.secrets_spec,
+                "options": dict(p.options),
+            }
+        )
+    return settings_raw, providers_raw
 
 
 def default_config_path() -> Path:

@@ -1,4 +1,4 @@
-# ASR 网关运行/测试依赖（刻意保持最少）
+# ASR 网关运行/测试依赖
 fastapi>=0.110
 uvicorn>=0.27
 httpx>=0.27
@@ -7,7 +7,9 @@ tencentcloud-sdk-python>=3.0.1000
 mcp>=1.0
 pytest>=8.0
 
-# 说明：providers.yaml 优先使用 PyYAML 解析；若部署环境未安装 PyYAML，
-# 网关会自动退回内置的最小 YAML 子集解析器（asr_gateway/yamlmini.py），
-# 因此 PyYAML 不是硬依赖（见 README「依赖与 YAML 解析」一节）。
-# pyyaml>=6.0  # 可选
+# 存储层：SQLAlchemy ORM。默认 sqlite（零依赖）；切换 PostgreSQL 需装对应驱动：
+#   PostgreSQL: psycopg[binary]>=3.1   （DATABASE_URL=postgresql+psycopg://...）
+#   MySQL:      pymysql>=1.1           （DATABASE_URL=mysql+pymysql://...）
+sqlalchemy>=2.0
+pyyaml>=6.0
+alembic>=1.13

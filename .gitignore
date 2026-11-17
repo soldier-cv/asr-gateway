@@ -27,3 +27,7 @@ htmlcov/
 
 # 运行产物
 *.log
+
+# 图标是 Web UI 资产，必须入库（静态目录在 asr_gateway/static/）
+!**/favicon*.ico
+!**/favicon*.png

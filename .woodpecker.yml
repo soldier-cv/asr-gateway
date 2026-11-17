@@ -61,6 +61,8 @@ steps:
       # curl：Grok 侧 curl 全链路验收测试需要该命令
       - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl
       - pip install -q -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
+      # schema 变更走版本化迁移（不靠应用启动自愈）
+      - mkdir -p data && alembic upgrade head
       - python -m pytest -q
 
   - name: build-and-push

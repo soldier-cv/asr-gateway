@@ -208,6 +208,28 @@ class ASRProvider(ABC):
         """返回远端统计的用量（基准单位：count 或 second）；不支持/未实现返回 None。"""
         return None
 
+    # -- 一键测活（非计费）---------------------------------------------------
+    async def probe(self) -> dict[str, Any]:
+        """轻量探测账号是否可用：只做本地配置/密钥校验，不发起计费识别。
+
+        子类可覆盖以加入真正的连通性检测（如厂商的配额查询接口）。默认实现
+        校验「已启用 + 密钥齐全」，足以在页面上一键发现配置缺失/被停用。
+        """
+        from ..config import REQUIRED_SECRETS
+
+        required = REQUIRED_SECRETS.get(self.provider_type, ())
+        missing = [k for k in required if not self.spec.secrets.get(k)]
+        ok = bool(required) and not missing
+        return {
+            "ok": ok,
+            "provider": self.name,
+            "type": self.provider_type,
+            "enabled": self.spec.enabled,
+            "missing_secrets": missing,
+            "capabilities": sorted(self.capabilities),
+            "detail": "配置与密钥校验通过" if ok else "密钥缺失或类型无必需密钥定义",
+        }
+
     # -- 生命周期 -----------------------------------------------------------
     async def aclose(self) -> None:
         return None
