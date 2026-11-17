@@ -21,7 +21,7 @@
         <div class="mini accent"><b>{{ kpi.providers }}</b><span>账号总数</span></div>
         <div class="mini"><b>{{ kpi.active }}</b><span>启用账号</span></div>
         <div class="mini"><b>{{ kpi.tokens }}</b><span>令牌总数</span></div>
-        <div class="mini"><b>{{ kpi.policy }}</b><span>额度策略</span></div>
+        <div class="mini policy"><b>{{ policyLabel(kpi.policy) }}</b><span>额度策略</span></div>
       </div>
     </div>
     <div v-if="health && health.config && health.config.last_error" class="error-box" style="margin-top:14px">
@@ -36,6 +36,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { get } from '../api'
+import { policyLabel } from '../labels'
 
 const kpi = reactive({ providers: '-', active: '-', tokens: '-', status: '-', policy: '-' })
 const providerNames = ref([])

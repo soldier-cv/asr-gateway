@@ -10,8 +10,10 @@
       <tbody>
         <tr v-for="p in rows" :key="p.name">
           <td>{{ p.name }}</td><td>{{ p.type }}</td><td>{{ p.priority }}</td><td>{{ p.weight }}</td>
-          <td>{{ (p.capabilities || []).join(' ') }}</td>
-          <td>{{ p.enabled ? '启用' : '停用' }}</td>
+          <td>
+            <span v-for="cap in p.capabilities" :key="cap" class="scope-tag">{{ capabilityLabel(cap) }} <small>{{ cap }}</small></span>
+          </td>
+          <td><span class="badge" :data-tone="p.enabled ? 'success' : 'neutral'">{{ p.enabled ? '启用' : '停用' }}</span></td>
           <td><button type="button" :disabled="busy[p.name]" @click="probe(p)">测活</button></td>
         </tr>
         <tr v-if="!rows.length"><td colspan="7">暂无账号</td></tr>
@@ -26,6 +28,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { get, post } from '../api'
+import { capabilityLabel } from '../labels'
 
 const emit = defineEmits(['flash'])
 const rows = ref([])

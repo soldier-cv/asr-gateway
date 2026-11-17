@@ -428,6 +428,46 @@ class Store:
             ).all()
         return {int(r[0]): float(r[1] or 0.0) for r in rows}
 
+    def token_usage_rows(
+        self, *, since: int, until: int | None = None, token_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """按时间区间取令牌调用流水（带令牌名/业务），供管理面多维度报表使用。
+
+        不跨表写库、不缓存：报表要的是与 token_usage 流水一致的实时口径。
+        until 为开区间上界，避免跨天边界重复计数。
+        """
+        from .orm import Token
+
+        stmt = (
+            select(
+                TokenUsage.token_id,
+                TokenUsage.capability,
+                TokenUsage.created_at,
+                TokenUsage.amount,
+                Token.name.label("token_name"),
+                Token.business.label("business"),
+            )
+            .join(Token, Token.id == TokenUsage.token_id)
+            .where(TokenUsage.created_at >= int(since))
+        )
+        if until is not None:
+            stmt = stmt.where(TokenUsage.created_at < int(until))
+        if token_id is not None:
+            stmt = stmt.where(TokenUsage.token_id == int(token_id))
+        with self._session() as s:
+            rows = s.execute(stmt.order_by(TokenUsage.created_at)).all()
+        return [
+            {
+                "token_id": int(r[0]),
+                "capability": r[1],
+                "created_at": int(r[2]),
+                "amount": float(r[3] or 0.0),
+                "token_name": r[4],
+                "business": r[5],
+            }
+            for r in rows
+        ]
+
     # -- 配置（入数据库）---------------------------------------------------
     def load_config(self) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
         """返回 (settings_dict, providers_raw_list)；库里没有配置时 None。"""

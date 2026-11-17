@@ -162,6 +162,8 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 
 - `GET/PUT /admin/api/config`：读取 / 保存配置（settings + providers）。
 - `POST /admin/api/providers/<name>/probe`：账号一键测活。
+- `GET /admin/api/usage/calls?days=30&dimension=token|business&token_id=`：按时间区间与维度统计调用次数，返回逐日 `series`、按维度聚合的 `breakdown` 与按能力聚合的 `by_capability`。口径是 `token_usage` 成功调用流水，与 `GET /usage`（厂商额度快照）分开。
+- `GET /admin/api/audit?since=<unix秒>&actor=&action=&limit=`：按时间/操作者/事件过滤审计日志。
 
 `last_used_at` 同样入库，重启不丢。
 

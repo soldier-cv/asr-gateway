@@ -33,7 +33,7 @@ import { post } from '../api'
 const nav = [
   { path: '/dashboard', label: '仪表' },
   { path: '/tokens', label: '令牌' },
-  { path: '/usage', label: '用量' },
+  { path: '/usage-report', label: '用量' },
   { path: '/providers', label: '提供商' },
   { path: '/config', label: '配置面板' },
   { path: '/audit', label: '日志审计' },

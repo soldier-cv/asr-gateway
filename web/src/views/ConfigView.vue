@@ -8,7 +8,7 @@
     <p v-if="error" class="error-box">{{ error }}</p>
 
     <form @submit.prevent="save">
-      <div class="grid-2">
+      <div class="grid-2 settings-grid">
         <div>
           <label>额度用尽策略</label>
           <select v-model="settings.on_quota_exhausted">
@@ -42,7 +42,11 @@
             </div>
             <div><label>优先级</label><input v-model.number="p.priority" type="number"></div>
             <div><label>权重</label><input v-model.number="p.weight" type="number" step="0.1"></div>
-            <div><label>能力（逗号分隔）</label><input v-model="p.capabilitiesText" type="text"></div>
+            <div>
+              <label>可用能力（逗号分隔）</label>
+              <input v-model="p.capabilitiesText" type="text" placeholder="short,file,stream">
+              <div class="meta-hint">可选：短音频 short、长音频 file、实时流 stream</div>
+            </div>
             <div><label>密钥引用</label><input v-model="p.secrets" type="text" placeholder="env / env:TENCENT_2"></div>
           </div>
           <div style="margin-top:8px"><label>额度（业务:月额度/单位，空格分隔）</label><input v-model="p.quotaText" type="text"></div>

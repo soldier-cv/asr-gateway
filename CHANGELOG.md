@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## v0.2.0 - 2026-11-17
+
 ### Added
 - Web 控制台重写为 Vue 3 + Vite SPA（`web/`）：真实 history 路由（`/dashboard` 等）、组件化页面、统一 API 客户端拦截 401；多阶段 Dockerfile 构建产物由 FastAPI 同进程托管，CI 无需改动。
 - 首启向导 `/setup`：首次安装由用户自设管理员用户名/口令，提交即登录进仪表盘；`/health.needs_setup` 提供首启判定。
@@ -13,6 +15,9 @@
 - 控制台新增模块：仪表、配置面板、提供商管理（含一键测活）、日志审计；登录框居中。
 - Alembic 版本化迁移（`migrations/`），CI 与启动均执行 `alembic upgrade head`。
 - favicon，安全响应头（CSP / X-Frame-Options / X-Content-Type-Options / Referrer-Policy）。
+- 管理面 `GET /admin/api/usage/calls`：按时间区间（1..365 天）、维度（令牌/业务）、可选令牌过滤聚合调用流水，返回逐日序列与占比；`GET /admin/api/audit` 支持 `since` 时间过滤。
+- 控制台「用量」页重构为两个标签：「调用用量」（区间 + 维度 + 令牌过滤、趋势图、明细占比）与「厂商额度」（月度配额快照）。
+- 控制台统一枚举中文展示：`web/src/labels.js` 集中维护能力（短音频/长音频/实时流）、额度策略、审计事件与结果的人话标签，以及时间格式化。
 
 ### Changed
 - **BREAKING** Web 控制台不再是单文件 HTML；旧的 localStorage 令牌机制移除，改服务端会话 Cookie。
@@ -22,11 +27,16 @@
 - 移除 `api_keys` 双表双写，凭证唯一真相源为 `tokens` 表。
 - 移除手写 `yamlmini`，PyYAML 设为硬依赖。
 - `token_usage` / `admin_sessions` 加外键级联；`/health` 不暴露绝对路径；令牌列表分页。
+- 控制台大屏自适应：shell 上限随屏宽从 1280 提升到 1600/1880px，侧栏、内边距与字号同步放大；配置表单/供应商卡片在宽屏扩为 3~4 列。
+- 令牌页从 7 列表格改为卡片列表：范围显示中文标签，密钥前缀附说明，`last_used_at` 格式化为本地时间，月度上限/并发/范围/启用收进「编辑」面板，吊销改为两步确认。
+- 日志审计页补时间范围/操作者/事件过滤，事件与结果显示中文标签，清理操作改为两步确认。
+- 前端「用量」路由从 `/usage` 改为 `/usage-report`，避免与数据面 `GET /usage` 冲突导致直接访问返回 JSON。
 
 ### Fixed
 - 控制台 CSP 放行内联样式/脚本：此前 `default-src 'self'` 拦截单文件页面的内联 `<style>`/`style=...`/`<script>`，导致页面无样式、图标异常放大、脚本不执行。
 - `/usage` 数据面 `Bearer` 调用在带会话场景外的 401 误判。
 - 单测中遗留 key 与统一凭证模型的语义不一致。
+- 日志审计页「清理过期日志」按钮此前被 `disabled` 卡住、无法进入两步确认。
 
 ## v0.1.2 - 2026-11-16
 - 容器化与 Woodpecker 部署流水线（compose 本机发布）。

@@ -21,6 +21,7 @@ import signal
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -67,6 +68,54 @@ def _usage_payload(engine: Engine, *, token_id: int | None = None) -> dict[str, 
         view["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine]
     report.update(view)
     return report
+
+
+def _calls_report(engine: Engine, *, days: int, dimension: str, token_id: int | None) -> dict[str, Any]:
+    """管理面调用用量报表：按时间区间 + 维度聚合 token_usage 流水。
+
+    只从 token_usage 取数（成功调用次数），与厂商额度（usage_records，count/second 混合单位）
+    分开呈现，避免把两种口径混在一张表里。日期按服务端本地时区分桶，逐日补零。
+    """
+    end = date.today()
+    start = end - timedelta(days=days - 1)
+    since = int(datetime.combine(start, dtime.min).timestamp())
+    until = int(datetime.combine(end + timedelta(days=1), dtime.min).timestamp())
+    rows = engine.store.token_usage_rows(since=since, until=until, token_id=token_id)
+
+    series = { (start + timedelta(days=i)).isoformat(): 0.0 for i in range(days) }
+    groups: dict[str, dict[str, Any]] = {}
+    caps: dict[str, float] = {}
+    for row in rows:
+        day = datetime.fromtimestamp(row["created_at"]).date().isoformat()
+        if day in series:
+            series[day] += row["amount"]
+        key = row["business"] if dimension == "business" else str(row["token_id"])
+        label = row["business"] if dimension == "business" else row["token_name"]
+        bucket = groups.setdefault(key, {"key": key, "label": label, "value": 0.0})
+        bucket["value"] += row["amount"]
+        cap = row["capability"]
+        caps[cap] = caps.get(cap, 0.0) + row["amount"]
+
+    def _num(value: float) -> int | float:
+        return int(value) if float(value).is_integer() else round(value, 2)
+
+    total = sum(series.values())
+    breakdown = sorted(groups.values(), key=lambda item: (-item["value"], item["label"]))
+    for item in breakdown:
+        item["share"] = round(item["value"] / total, 4) if total else 0.0
+        item["value"] = _num(item["value"])
+    return {
+        "from": start.isoformat(),
+        "to": end.isoformat(),
+        "days": days,
+        "dimension": dimension,
+        "total": _num(total),
+        "series": [{"date": day, "value": _num(value)} for day, value in series.items()],
+        "breakdown": breakdown,
+        "by_capability": [
+            {"key": key, "value": _num(value)} for key, value in sorted(caps.items(), key=lambda kv: -kv[1])
+        ],
+    }
 
 
 def create_app(
@@ -610,6 +659,20 @@ def create_app(
         )
         return result
 
+    @app.get("/admin/api/usage/calls")
+    async def admin_usage_calls(
+        engine: Engine = Depends(require_admin),
+        days: int = 30,
+        dimension: str = "token",
+        token_id: int | None = None,
+    ) -> dict[str, Any]:
+        """调用用量：days 天区间，dimension 决定按令牌还是业务聚合，可选只看某把令牌。"""
+        if days < 1 or days > 365:
+            raise BadRequest("days 必须在 1..365 之间")
+        if dimension not in ("token", "business"):
+            raise BadRequest("dimension 只能是 token 或 business")
+        return _calls_report(engine, days=days, dimension=dimension, token_id=token_id)
+
     @app.post("/admin/api/providers/{name}/probe")
     async def probe_provider(
         name: str, request: Request, engine: Engine = Depends(require_admin)
@@ -628,8 +691,13 @@ def create_app(
         limit: int = 50,
         actor: str | None = None,
         action: str | None = None,
+        since: int | None = None,
     ) -> dict[str, Any]:
-        return {"items": engine.store.query_audit(limit=min(max(limit, 1), 500), actor=actor, action=action)}
+        return {
+            "items": engine.store.query_audit(
+                limit=min(max(limit, 1), 500), actor=actor, action=action, since=since
+            )
+        }
 
     @app.delete("/admin/api/audit")
     async def purge_audit(

@@ -22,7 +22,8 @@ export const router = createRouter({
         { path: '', redirect: '/dashboard' },
         { path: 'dashboard', name: 'dashboard', component: DashboardView, meta: { title: '仪表' } },
         { path: 'tokens', name: 'tokens', component: TokensView, meta: { title: '令牌' } },
-        { path: 'usage', name: 'usage', component: UsageView, meta: { title: '用量' } },
+        // 不能叫 /usage：那是数据面 GET /usage 接口，直接访问会被 API 抢先匹配返回 JSON。
+        { path: 'usage-report', name: 'usage', component: UsageView, meta: { title: '用量' } },
         { path: 'providers', name: 'providers', component: ProvidersView, meta: { title: '提供商' } },
         { path: 'config', name: 'config', component: ConfigView, meta: { title: '配置面板' } },
         { path: 'audit', name: 'audit', component: AuditView, meta: { title: '日志审计' } },

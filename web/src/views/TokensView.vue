@@ -6,64 +6,125 @@
     </h2>
     <p class="error-box" v-if="error">{{ error }}</p>
 
-    <form @submit.prevent="issue">
+    <form class="issue-form" @submit.prevent="issue">
+      <div class="issue-form-title">发放新令牌</div>
       <div class="grid">
-        <div><label>名称</label><input v-model="form.name" type="text" required maxlength="64"></div>
-        <div><label>业务</label><input v-model="form.business" type="text" required maxlength="64"></div>
+        <div><label>令牌名称</label><input v-model="form.name" type="text" required maxlength="64" placeholder="例如：采数盒"></div>
+        <div><label>所属业务</label><input v-model="form.business" type="text" required maxlength="64" placeholder="用于归类与统计"></div>
         <div><label>月度上限（次）</label><input v-model="form.monthly_limit" type="number" min="0" step="1" placeholder="不限"></div>
-        <div><label>实时并发</label><input v-model.number="form.max_concurrent_stream" type="number" min="0" step="1" required></div>
+        <div><label>实时并发上限</label><input v-model.number="form.max_concurrent_stream" type="number" min="0" step="1" required></div>
       </div>
-      <div style="margin-top:12px">
-        <label>范围</label>
+      <div class="scope-picker">
+        <label class="scope-picker-title">可用能力</label>
         <div class="scopes">
-          <label v-for="s in allScopes" :key="s"><input type="checkbox" :value="s" v-model="form.scopes"> {{ s }}</label>
+          <label v-for="cap in CAPABILITIES" :key="cap.key" class="scope-check">
+            <input type="checkbox" :value="cap.key" v-model="form.scopes">
+            <span>{{ cap.label }}</span><small>{{ cap.key }}</small>
+          </label>
         </div>
       </div>
-      <div class="actions"><button class="primary" type="submit" :disabled="busy">发放</button></div>
+      <div class="actions"><button class="primary" type="submit" :disabled="busy">发放令牌</button></div>
     </form>
 
-    <div class="scroll">
-      <table>
-        <thead><tr><th>名称</th><th>前缀</th><th>业务</th><th>范围</th><th>用量</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="row in rows" :key="row.id">
-            <td>{{ row.name }}</td>
-            <td><code>{{ row.key_prefix }}</code></td>
-            <td>{{ row.business }}</td>
-            <td>
-              <label v-for="s in allScopes" :key="s" style="display:inline-flex;gap:4px;margin-right:8px">
-                <input type="checkbox" :checked="(row.scopes || []).includes(s)" @change="toggleScope(row, s, $event)"> {{ s }}
+    <div class="list-head">
+      <h3>已发放令牌</h3>
+      <span class="muted-count">共 {{ rows.length }} 枚</span>
+      <button type="button" class="ghost" @click="load">刷新</button>
+    </div>
+
+    <div v-if="!rows.length" class="empty">还没有令牌。用上面的表单发放第一枚。</div>
+
+    <div class="token-list">
+      <article v-for="row in rows" :key="row.id" class="token-card">
+        <div class="token-head">
+          <div class="token-title">
+            <strong>{{ row.name }}</strong>
+            <span class="badge" :data-tone="row.enabled ? 'success' : 'neutral'">
+              {{ row.enabled ? '启用中' : '已停用' }}
+            </span>
+          </div>
+          <div class="token-actions">
+            <button type="button" class="ghost" @click="toggleEdit(row)">
+              {{ editing === row.id ? '收起' : '编辑' }}
+            </button>
+            <button type="button" class="ghost" @click="toggle(row)">
+              {{ row.enabled ? '停用' : '启用' }}
+            </button>
+            <button type="button" class="danger" @click="revoke(row, $event)">
+              {{ armed[row.id] ? '确认吊销' : '吊销' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="token-meta">
+          <div><span class="meta-label">业务</span><span class="meta-value">{{ row.business }}</span></div>
+          <div>
+            <span class="meta-label">密钥前缀</span>
+            <code class="prefix">{{ row.key_prefix }}…</code>
+            <span class="meta-hint">仅前 8 位，完整密钥只在发放时显示一次</span>
+          </div>
+        </div>
+
+        <div class="token-scopes">
+          <span class="meta-label">可用能力</span>
+          <span v-for="cap in row.scopes" :key="cap" class="scope-tag">{{ capabilityLabel(cap) }} <small>{{ cap }}</small></span>
+          <span v-if="!row.scopes.length" class="meta-hint">无</span>
+        </div>
+
+        <div class="token-usage">
+          <div class="usage-line">
+            <span class="meta-label">本月用量</span>
+            <strong>{{ row.used }}</strong> / <span>{{ row.unlimited ? '不限' : row.monthly_limit + ' 次' }}</span>
+            <span v-if="row.inflight" class="inflight">进行中 {{ row.inflight }}</span>
+          </div>
+          <div class="bar" :class="barClass(row)"><span :style="{ width: barWidth(row) + '%' }"></span></div>
+          <div class="usage-foot">
+            <span>重置日 {{ row.reset_date }}</span>
+            <span>最近使用 {{ formatTime(row.last_used_at) }}</span>
+            <span v-if="row.active_streams">实时会话 {{ row.active_streams }}</span>
+          </div>
+        </div>
+
+        <div v-if="editing === row.id" class="editor">
+          <div class="editor-title">编辑令牌设置</div>
+          <div class="grid">
+            <div>
+              <label>月度上限（次，留空为不限）</label>
+              <input v-model="drafts[row.id].limit" type="number" min="0" step="1" placeholder="不限">
+            </div>
+            <div>
+              <label>实时并发上限</label>
+              <input v-model.number="drafts[row.id].concurrent" type="number" min="0" step="1">
+            </div>
+          </div>
+          <div class="scope-picker">
+            <label class="scope-picker-title">可用能力</label>
+            <div class="scopes">
+              <label v-for="cap in CAPABILITIES" :key="cap.key" class="scope-check">
+                <input type="checkbox" :value="cap.key" v-model="drafts[row.id].scopes">
+                <span>{{ cap.label }}</span><small>{{ cap.key }}</small>
               </label>
-            </td>
-            <td>
-              {{ row.used }} / {{ limitText(row) }}<br>剩余 {{ remainText(row) }}
-              <div class="bar" :class="barClass(row)"><span :style="{ width: barWidth(row) + '%' }"></span></div>
-              <span class="note">重置日 {{ row.reset_date }}</span>
-            </td>
-            <td>{{ row.enabled ? '启用' : '停用' }}<br><span class="note">最近使用 {{ row.last_used_at || '无' }}</span></td>
-            <td>
-              <div class="row-actions">
-                <input v-model.number="drafts[row.id].limit" type="number" min="0" step="1" placeholder="不限">
-                <input v-model.number="drafts[row.id].concurrent" type="number" min="0" step="1">
-                <button type="button" @click="save(row)">保存</button>
-                <button type="button" @click="toggle(row)">{{ row.enabled ? '停用' : '启用' }}</button>
-                <button type="button" class="danger" @click="revoke(row, $event)">{{ armed[row.id] ? '确认吊销' : '吊销' }}</button>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!rows.length"><td colspan="7">暂无令牌</td></tr>
-        </tbody>
-      </table>
+            </div>
+          </div>
+          <label class="enable-check">
+            <input v-model="drafts[row.id].enabled" type="checkbox"> 启用这枚令牌
+          </label>
+          <div class="actions">
+            <button type="button" class="primary" @click="save(row)">保存修改</button>
+            <button type="button" class="ghost" @click="editing = ''">取消</button>
+          </div>
+        </div>
+      </article>
     </div>
 
     <div v-if="secret" class="modal">
       <div class="dialog" role="dialog" aria-modal="true">
-        <h2>请保存明文</h2>
-        <p class="note">关闭后无法再次查看。</p>
+        <h2>请保存明文密钥</h2>
+        <p class="note">关闭后无法再次查看。请立即复制到调用方配置中。</p>
         <code class="secret">{{ secret }}</code>
         <div class="actions">
-          <button type="button" class="primary" @click="copySecret">{{ copied ? '已复制' : '复制' }}</button>
-          <button type="button" @click="secret = ''">关闭</button>
+          <button type="button" class="primary" @click="copySecret">{{ copied ? '已复制' : '复制密钥' }}</button>
+          <button type="button" @click="secret = ''">我已保存，关闭</button>
         </div>
       </div>
     </div>
@@ -73,20 +134,20 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { get, post, patch, del } from '../api'
+import { CAPABILITIES, capabilityLabel, formatTime } from '../labels'
 
 const emit = defineEmits(['flash'])
-const allScopes = ['short', 'file', 'stream']
+const allScopes = CAPABILITIES.map((c) => c.key)
 const rows = ref([])
 const drafts = reactive({})
 const armed = reactive({})
+const editing = ref('')
 const error = ref('')
 const busy = ref(false)
 const secret = ref('')
 const copied = ref(false)
 const form = reactive({ name: '', business: '', monthly_limit: null, max_concurrent_stream: 1, scopes: [...allScopes] })
 
-function limitText(r) { return r.unlimited || r.monthly_limit == null ? '不限' : String(r.monthly_limit) }
-function remainText(r) { return r.unlimited || r.remaining == null ? '不限' : String(r.remaining) }
 function barWidth(r) {
   if (r.unlimited || r.monthly_limit == null || !r.monthly_limit) return 0
   return Math.max(0, Math.min(100, Math.round((r.used / r.monthly_limit) * 100)))
@@ -95,19 +156,23 @@ function barClass(r) {
   const p = barWidth(r)
   return p >= 100 ? 'full' : p >= 80 ? 'warn' : ''
 }
-function toggleScope(row, scope, event) {
-  const set = new Set(row.scopes || [])
-  if (event.target.checked) set.add(scope); else set.delete(scope)
-  row.scopes = [...set]
+
+function toggleEdit(row) {
+  if (editing.value === row.id) { editing.value = ''; return }
+  editing.value = row.id
+  drafts[row.id] = {
+    limit: row.monthly_limit,
+    concurrent: row.max_concurrent_stream,
+    scopes: [...(row.scopes || [])],
+    enabled: row.enabled,
+  }
 }
 
 async function load() {
   try {
     const data = await get('/admin/api/tokens?limit=500')
     rows.value = data.tokens || []
-    for (const r of rows.value) {
-      drafts[r.id] = { limit: r.monthly_limit, concurrent: r.max_concurrent_stream }
-    }
+    editing.value = ''
   } catch (err) { error.value = err.message }
 }
 
@@ -133,29 +198,40 @@ async function issue() {
 
 async function save(row) {
   try {
-    await patch(`/admin/api/tokens/${row.id}`, {
-      scopes: row.scopes || [],
-      monthly_limit: drafts[row.id].limit === '' || drafts[row.id].limit == null ? null : Number(drafts[row.id].limit),
-      max_concurrent_stream: Number(drafts[row.id].concurrent),
+    const d = drafts[row.id]
+    const updated = await patch(`/admin/api/tokens/${row.id}`, {
+      scopes: d.scopes,
+      monthly_limit: d.limit === '' || d.limit == null ? null : Number(d.limit),
+      max_concurrent_stream: Number(d.concurrent),
+      enabled: !!d.enabled,
     })
-    emit('flash', '已保存')
-    await load()
+    Object.assign(row, updated)
+    editing.value = ''
+    emit('flash', '令牌设置已保存')
   } catch (err) { error.value = err.message }
 }
+
 async function toggle(row) {
   try {
-    await patch(`/admin/api/tokens/${row.id}`, { enabled: !row.enabled })
-    await load()
+    const updated = await patch(`/admin/api/tokens/${row.id}`, { enabled: !row.enabled })
+    Object.assign(row, updated)
+    emit('flash', row.enabled ? '令牌已启用' : '令牌已停用')
   } catch (err) { error.value = err.message }
 }
+
 async function revoke(row, event) {
-  if (!armed[row.id]) { armed[row.id] = true; event.target.textContent = '确认吊销'; return }
+  if (!armed[row.id]) {
+    armed[row.id] = true
+    event.target.textContent = '确认吊销'
+    return
+  }
   try {
     await del(`/admin/api/tokens/${row.id}`)
-    emit('flash', '已吊销')
+    emit('flash', '令牌已吊销')
     await load()
   } catch (err) { error.value = err.message }
 }
+
 async function copySecret() {
   try { await navigator.clipboard.writeText(secret.value); copied.value = true } catch { /* 忽略 */ }
 }
