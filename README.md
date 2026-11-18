@@ -76,12 +76,17 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 真实密钥放 `.env` 或进程环境，不进 git。`.env.example` 只有占位符。`load_dotenv` 默认不覆盖已经存在的环境变量。
 
-| 变量 | 作用 |
-| --- | --- |
-| `ASR_GATEWAY_API_KEY` | 启动时引导一把网关 Key（落库仍是 sha256）。正式环境更建议用下面的 CLI |
-| `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY` / `TENCENT_APP_ID` | `secrets: env` 的账号 |
-| `TENCENT_2_SECRET_ID` 等 | `secrets: env:TENCENT_2` 的账号，前缀后加 `_SECRET_ID` / `_SECRET_KEY` / `_APP_ID` |
-| `ASR_GATEWAY_CONFIG` | 配置文件路径，默认 `./providers.yaml` |
+| 变量 | 作用 | 必要性 |
+| --- | --- | --- |
+| `ASR_GATEWAY_API_KEY` | 首启引导一枚全能力令牌（库内只存 sha256）。之后更推荐在控制台发放 | 必填 |
+| `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY` | 腾讯云账号 1 密钥（`secrets: env`）；真实识别必须有 | 必填 |
+| `TENCENT_APP_ID` | 实时流识别需要；只做短音频/录音文件识别可不填 | 按需 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 设了则启动即建管理员、跳过 `/setup` 向导；不设则由向导创建 | 按需 |
+| `ADMIN_TOKEN` | 兼容 CI/脚本的静态管理令牌；留空则首次启动生成 `secrets/admin_token` | 按需 |
+| `DATABASE_URL` | 默认 sqlite；切 PostgreSQL/MySQL 才需要（需装对应驱动） | 按需 |
+| `TENCENT_2_SECRET_ID` 等 | 第二个腾讯云账号（`secrets: env:TENCENT_2`） | 按需 |
+| `ASR_GATEWAY_TOKEN_ENV` | 新发令牌的环境段，live 或 test，默认 live | 按需 |
+| `ASR_GATEWAY_CONFIG` | providers.yaml 种子路径，镜像已内置 `/app/providers.yaml`，通常不用设 | 按需 |
 
 多账号二选一：
 
@@ -156,7 +161,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 
 ## 配置与存储
 
-可变配置（供应商、额度、超时、额度策略、对账开关）已从 `providers.yaml` / env 迁到**数据库**，通过配置面板管理，保存后即时热生效。env 只保留不可变值：`ADMIN_TOKEN`、云厂商密钥、`DATABASE_URL`、引导 Key。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
+可变配置（供应商、额度、超时、额度策略、对账开关）已从 `providers.yaml` / env 迁到**数据库**，通过配置面板管理，保存后即时热生效。env 只保留不可变值：云厂商密钥、`DATABASE_URL`、引导 Key，以及可选的 `ADMIN_TOKEN` / `ADMIN_USERNAME` / `ADMIN_PASSWORD`。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
 
 存储层是 SQLAlchemy ORM，默认 sqlite（零运维）。设置 `DATABASE_URL` 即可切换到 PostgreSQL / MySQL（需装对应驱动，见 `requirements.txt`），业务代码不需要改动。管理接口：
 

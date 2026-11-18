@@ -33,6 +33,7 @@
 - 前端「用量」路由从 `/usage` 改为 `/usage-report`，避免与数据面 `GET /usage` 冲突导致直接访问返回 JSON。
 
 ### Fixed
+- `.env.example` 管理员初始化说明改为首启 `/setup` 向导，并按「必填 / 按需」重排；README 环境变量表同步对齐。
 - 控制台 CSP 放行内联样式/脚本：此前 `default-src 'self'` 拦截单文件页面的内联 `<style>`/`style=...`/`<script>`，导致页面无样式、图标异常放大、脚本不执行。
 - `/usage` 数据面 `Bearer` 调用在带会话场景外的 401 误判。
 - 单测中遗留 key 与统一凭证模型的语义不一致。
