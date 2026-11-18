@@ -8,19 +8,11 @@
 
     <div class="filters">
       <label>时间范围
-        <select v-model.number="range" @change="load">
-          <option :value="1">近 24 小时</option>
-          <option :value="7">近 7 天</option>
-          <option :value="30">近 30 天</option>
-          <option :value="0">全部</option>
-        </select>
+        <AppSelect v-model="range" :options="rangeOptions" @change="load" />
       </label>
       <label>操作者<input v-model="actor" type="text" placeholder="用户名" @change="load"></label>
       <label>事件
-        <select v-model="action" @change="load">
-          <option value="">全部事件</option>
-          <option v-for="item in actionOptions" :key="item.key" :value="item.key">{{ item.label }}</option>
-        </select>
+        <AppSelect v-model="action" :options="actionSelectOptions" @change="load" />
       </label>
       <button type="button" class="ghost" @click="load">查询</button>
     </div>
@@ -56,6 +48,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { get, del } from '../api'
 import { AUDIT_ACTIONS, actionLabel, outcomeLabel, formatTime } from '../labels'
+import AppSelect from '../components/AppSelect.vue'
 
 const emit = defineEmits(['flash'])
 const items = ref([])
@@ -66,7 +59,14 @@ const action = ref('')
 const armed = ref(false)
 const error = ref('')
 
+const rangeOptions = [
+  { value: 1, label: '近 24 小时' }, { value: 7, label: '近 7 天' },
+  { value: 30, label: '近 30 天' }, { value: 0, label: '全部' },
+]
 const actionOptions = computed(() => Object.entries(AUDIT_ACTIONS).map(([key, label]) => ({ key, label })))
+const actionSelectOptions = computed(() => [{ value: '', label: '全部事件' }].concat(
+  actionOptions.value.map((o) => ({ value: o.key, label: o.label }))
+))
 
 function tone(outcome) {
   return outcome === 'ok' ? 'success' : outcome === 'denied' ? 'warning' : 'error'

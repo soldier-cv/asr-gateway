@@ -15,16 +15,13 @@
     <div v-if="tab === 'calls'" class="usage-panel">
       <div class="filters">
         <label>时间区间
-          <select v-model.number="days" @change="loadCalls"><option :value="7">近 7 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select>
+          <AppSelect v-model="days" :options="dayOptions" @change="loadCalls" />
         </label>
         <label>统计维度
-          <select v-model="dimension" @change="loadCalls"><option value="token">按令牌</option><option value="business">按业务</option></select>
+          <AppSelect v-model="dimension" :options="dimensionOptions" @change="loadCalls" />
         </label>
         <label>令牌
-          <select v-model="tokenId" @change="loadCalls">
-            <option value="">全部令牌</option>
-            <option v-for="t in tokens" :key="t.id" :value="t.id">{{ t.name }}（{{ t.business }}）</option>
-          </select>
+          <AppSelect v-model="tokenId" :options="tokenOptions" @change="loadCalls" />
         </label>
       </div>
 
@@ -60,23 +57,30 @@
       </table></div>
     </div>
 
-    <!-- 厂商额度：月度配额快照 -->
+    <!-- 厂商额度：一个厂商一张卡片，卡内按能力分多行 -->
     <div v-else class="usage-panel">
-      <div class="scroll"><table>
-        <thead><tr><th>账号</th><th>能力</th><th>已用</th><th>额度</th><th>剩余</th><th>重置日</th></tr></thead>
-        <tbody>
-          <tr v-for="(q, biz) in providerQuotas" :key="q.name + biz">
-            <td>{{ q.name }}</td><td>{{ capabilityLabel(biz) }}</td>
-            <td>{{ q.used }}{{ unit(q.unit) }}</td>
-            <td>{{ q.unlimited ? '不限' : q.limit + unit(q.unit) }}</td>
-            <td>{{ q.unlimited ? '不限' : q.remaining + unit(q.unit) }}
-              <div class="bar" :class="barClass(q)"><span :style="{ width: barWidth(q) + '%' }"></span></div>
-            </td>
-            <td>{{ q.reset_date }}</td>
-          </tr>
-          <tr v-if="!providerQuotas.length"><td colspan="6">暂无账号</td></tr>
-        </tbody>
-      </table></div>
+      <div class="quota-grid">
+        <div v-for="p in usage.providers" :key="p.name" class="quota-card">
+          <div class="quota-card-head">
+            <b>{{ p.name }}</b>
+            <span class="quota-card-type">{{ p.type }}</span>
+            <span class="badge" :data-tone="p.enabled ? 'success' : 'neutral'">{{ p.enabled ? '启用' : '停用' }}</span>
+          </div>
+          <div class="quota-line" v-for="(q, biz) in p.quotas" :key="biz">
+            <div class="quota-line-top">
+              <span class="quota-biz">{{ capabilityLabel(biz) }} <small>{{ biz }}</small></span>
+              <span class="quota-figures">
+                <span>已用 <b>{{ q.used }}{{ unit(q.unit) }}</b></span>
+                <span>额度 <b>{{ q.unlimited ? '不限' : q.limit + unit(q.unit) }}</b></span>
+                <span>剩余 <b>{{ q.unlimited ? '不限' : q.remaining + unit(q.unit) }}</b></span>
+              </span>
+            </div>
+            <div class="bar" :class="barClass(q)"><span :style="{ width: barWidth(q) + '%' }"></span></div>
+          </div>
+          <div v-if="!Object.keys(p.quotas || {}).length" class="quota-empty">无额度配置</div>
+        </div>
+        <div v-if="!usage.providers || !usage.providers.length" class="quota-empty">暂无账号</div>
+      </div>
     </div>
   </section>
 </template>
@@ -85,6 +89,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { get } from '../api'
 import { capabilityLabel } from '../labels'
+import AppSelect from '../components/AppSelect.vue'
 
 const tab = ref('calls')
 const days = ref(30)
@@ -96,13 +101,11 @@ const usage = ref({})
 const error = ref('')
 const loading = ref(false)
 
-const providerQuotas = computed(() => {
-  const out = []
-  for (const p of usage.value.providers || []) {
-    for (const [biz, q] of Object.entries(p.quotas || {})) out.push({ name: p.name, biz, ...q })
-  }
-  return out
-})
+const dayOptions = [{ value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }, { value: 90, label: '近 90 天' }]
+const dimensionOptions = [{ value: 'token', label: '按令牌' }, { value: 'business', label: '按业务' }]
+const tokenOptions = computed(() => [{ value: '', label: '全部令牌' }].concat(
+  (tokens.value || []).map((t) => ({ value: t.id, label: `${t.name}（${t.business}）` }))
+))
 
 const maxValue = computed(() => Math.max(1, ...(report.value.series || []).map((p) => p.value)))
 const points = computed(() => (report.value.series || []).map((p) => ({

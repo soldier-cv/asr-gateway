@@ -10,16 +10,11 @@
       <div class="grid-2 settings-grid">
         <div>
           <label>额度用尽策略</label>
-          <select v-model="settings.on_quota_exhausted">
-            <option v-for="p in policies" :key="p.key" :value="p.key">{{ p.label }}</option>
-          </select>
+          <AppSelect v-model="settings.on_quota_exhausted" :options="policies" />
         </div>
         <div>
           <label>每日远端对账</label>
-          <select v-model="reconcileEnabled">
-            <option value="true">开启</option>
-            <option value="false">关闭</option>
-          </select>
+          <AppSelect v-model="reconcileEnabled" :options="reconcileOptions" />
         </div>
         <div><label>短音频上限（秒）</label><input v-model.number="settings.short_max_seconds" type="number" min="1" step="1"></div>
         <div><label>长音频超时（秒）</label><input v-model.number="settings.file_timeout_seconds" type="number" min="1" step="1"></div>
@@ -37,6 +32,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { get, put } from '../api'
 import { POLICIES } from '../labels'
+import AppSelect from '../components/AppSelect.vue'
 
 const emit = defineEmits(['flash'])
 const settings = reactive({})
@@ -45,7 +41,8 @@ const reconcileHours = ref(24)
 const error = ref('')
 const busy = ref(false)
 
-const policies = Object.entries(POLICIES).map(([key, label]) => ({ key, label }))
+const policies = Object.entries(POLICIES).map(([value, label]) => ({ value, label }))
+const reconcileOptions = [{ value: 'true', label: '开启' }, { value: 'false', label: '关闭' }]
 
 async function load() {
   try {

@@ -42,14 +42,40 @@
       <div class="dialog" role="dialog" aria-modal="true" :aria-label="editing ? '编辑账号' : '新增账号'">
         <h2>{{ editing ? '编辑账号' : '新增账号' }}</h2>
         <p class="error-box" v-if="dialogError">{{ dialogError }}</p>
+
+        <h3>基础</h3>
         <div class="grid-2">
           <div><label>名称</label><input v-model="form.name" type="text" placeholder="例如 tencent-acc1"></div>
-          <div>
-            <label>类型</label>
-            <select v-model="form.type"><option value="tencent">tencent</option><option value="local">local</option></select>
-          </div>
+          <div><label>平台类型</label><AppSelect v-model="form.type" :options="typeOptions" @change="onTypeChange" /></div>
           <div><label>优先级（小者优先）</label><input v-model.number="form.priority" type="number"></div>
           <div><label>权重</label><input v-model.number="form.weight" type="number" step="0.1"></div>
+        </div>
+
+        <h3>平台配置 · {{ form.type === 'tencent' ? '腾讯云' : '本地自建 ASR' }}</h3>
+        <div class="platform-box" v-if="form.type === 'tencent'">
+          <div class="grid-2">
+            <div>
+              <label>密钥来源</label>
+              <AppSelect v-model="form.secretSource" :options="secretSourceOptions" />
+            </div>
+            <div v-if="form.secretSource === 'file'">
+              <label>密钥文件路径</label>
+              <input v-model="form.secretFile" type="text" placeholder="secrets/tencent-acc1.env">
+            </div>
+          </div>
+          <div class="grid-2" style="margin-top:10px">
+            <div><label>地域 Region</label><input v-model="form.options.region" type="text" placeholder="ap-guangzhou"></div>
+            <div><label>对账时长单位</label><AppSelect v-model="form.options.usage_duration_unit" :options="durationUnitOptions" /></div>
+            <div><label>短音频引擎</label><input v-model="form.options.engine_short" type="text" placeholder="16k_zh"></div>
+            <div><label>录音文件引擎</label><input v-model="form.options.engine_file" type="text" placeholder="16k_zh"></div>
+            <div><label>实时流引擎</label><input v-model="form.options.engine_stream" type="text" placeholder="16k_zh"></div>
+          </div>
+        </div>
+        <div class="platform-box" v-else>
+          <div class="grid-2">
+            <div><label>服务地址 Base URL</label><input v-model="form.options.base_url" type="text" placeholder="http://127.0.0.1:8710"></div>
+            <div><label>模型 Model</label><input v-model="form.options.model" type="text" placeholder="sensevoice"></div>
+          </div>
         </div>
 
         <h3>可用能力</h3>
@@ -59,14 +85,11 @@
           </label>
         </div>
 
-        <h3>密钥引用</h3>
-        <input v-model="form.secrets" type="text" placeholder="env / env:TENCENT_2 / secrets/xxx.env">
-
         <h3>额度（按业务）</h3>
         <div class="quota-rows">
           <div v-for="cap in caps" :key="cap" class="quota-row">
             <span class="quota-name">{{ capabilityLabel(cap) }} <small>{{ cap }}</small></span>
-            <select v-model="form.quota[cap].unit"><option value="count">次</option><option value="hour">小时</option></select>
+            <AppSelect v-model="form.quota[cap].unit" :options="unitOptions" />
             <input v-model.number="form.quota[cap].monthly" type="number" min="0" step="1" :disabled="form.quota[cap].unlimited">
             <label class="inline"><input type="checkbox" v-model="form.quota[cap].unlimited"> 不限</label>
           </div>
@@ -87,24 +110,56 @@
 import { ref, reactive, onMounted } from 'vue'
 import { get, put, post } from '../api'
 import { capabilityLabel, CAPABILITIES } from '../labels'
+import AppSelect from '../components/AppSelect.vue'
 
 const emit = defineEmits(['flash'])
 const caps = CAPABILITIES.map((c) => c.key)
+const typeOptions = [
+  { value: 'tencent', label: '腾讯云 Tencent' },
+  { value: 'local', label: '本地自建 Local' },
+]
+const secretSourceOptions = [
+  { value: 'env', label: '默认环境变量（TENCENT_*）' },
+  { value: 'env2', label: '第二组环境变量（TENCENT_2_*）' },
+  { value: 'file', label: '独立密钥文件' },
+]
+const durationUnitOptions = [
+  { value: 'second', label: '秒' },
+  { value: 'hour', label: '小时' },
+]
+const unitOptions = [{ value: 'count', label: '次' }, { value: 'hour', label: '小时' }]
+
 const rows = ref([])
 const busy = reactive({})
 const armed = reactive({})
 const error = ref('')
 const dialogOpen = ref(false)
 const dialogError = ref('')
-const editing = ref(null)      // 原始 provider 对象（保留 options/index）
+const editing = ref(null)
 const saving = ref(false)
 const form = reactive(emptyForm())
 
-function emptyForm() {
+function emptyQuota() {
   const q = {}
   for (const c of caps) q[c] = { unit: c === 'short' ? 'count' : 'hour', monthly: c === 'short' ? 5000 : 5, unlimited: false }
-  return { name: '', type: 'tencent', enabled: true, priority: 10, weight: 1, secrets: '',
-           caps: { short: false, file: false, stream: false }, quota: q }
+  return q
+}
+function emptyForm() {
+  return {
+    name: '', type: 'tencent', enabled: true, priority: 10, weight: 1,
+    caps: { short: false, file: false, stream: false },
+    quota: emptyQuota(),
+    secretSource: 'env', secretFile: '',
+    options: { region: 'ap-guangzhou', usage_duration_unit: 'second',
+               engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh' },
+  }
+}
+
+function secretsToSource(sec) {
+  if (!sec || sec === 'env') return { secretSource: 'env', secretFile: '' }
+  if (sec === 'env:TENCENT_2') return { secretSource: 'env2', secretFile: '' }
+  if (sec.startsWith('env:')) return { secretSource: 'env2', secretFile: '' }
+  return { secretSource: 'file', secretFile: sec }
 }
 
 function toForm(p) {
@@ -114,15 +169,32 @@ function toForm(p) {
   f.enabled = p.enabled !== false
   f.priority = p.priority ?? 10
   f.weight = p.weight ?? 1
-  f.secrets = p.secrets || ''
+  Object.assign(f, secretsToSource(p.secrets))
   for (const c of caps) {
     f.caps[c] = (p.capabilities || []).includes(c)
     const q = (p.quota || {})[c]
-    if (q) {
-      f.quota[c] = { unit: q.unit || 'count', monthly: q.monthly ?? 0, unlimited: !!q.unlimited }
-    }
+    if (q) f.quota[c] = { unit: q.unit || 'count', monthly: q.monthly ?? 0, unlimited: !!q.unlimited }
+  }
+  if (p.type === 'local') {
+    f.options = { base_url: (p.options || {}).base_url || 'http://127.0.0.1:8710',
+                  model: (p.options || {}).model || 'sensevoice' }
+  } else {
+    f.options = { region: (p.options || {}).region || 'ap-guangzhou',
+                  usage_duration_unit: (p.options || {}).usage_duration_unit || 'second',
+                  engine_short: (p.options || {}).engine_short || '16k_zh',
+                  engine_file: (p.options || {}).engine_file || '16k_zh',
+                  engine_stream: (p.options || {}).engine_stream || '16k_zh' }
   }
   return f
+}
+
+function onTypeChange() {
+  if (form.type === 'local') {
+    form.options = { base_url: 'http://127.0.0.1:8710', model: 'sensevoice' }
+  } else {
+    form.options = { region: 'ap-guangzhou', usage_duration_unit: 'second',
+                     engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh' }
+  }
 }
 
 function fromForm(base) {
@@ -134,6 +206,19 @@ function fromForm(base) {
       ? { unit: form.quota[c].unit, unlimited: true }
       : { unit: form.quota[c].unit, monthly: Number(form.quota[c].monthly) }
   }
+  let secrets = 'env'
+  if (form.type === 'tencent') {
+    if (form.secretSource === 'env2') secrets = 'env:TENCENT_2'
+    else if (form.secretSource === 'file') secrets = form.secretFile.trim()
+    else secrets = 'env'
+  } else {
+    secrets = null
+  }
+  const options = form.type === 'tencent'
+    ? { region: form.options.region.trim(), usage_duration_unit: form.options.usage_duration_unit,
+        engine_short: form.options.engine_short.trim(), engine_file: form.options.engine_file.trim(),
+        engine_stream: form.options.engine_stream.trim() }
+    : { base_url: form.options.base_url.trim(), model: form.options.model.trim() }
   return {
     ...(base || {}),
     name: form.name.trim(),
@@ -141,7 +226,8 @@ function fromForm(base) {
     enabled: !!form.enabled,
     priority: Number(form.priority),
     weight: Number(form.weight),
-    secrets: form.secrets.trim() || null,
+    secrets,
+    options,
     capabilities,
     quota,
   }
@@ -154,7 +240,6 @@ async function load() {
   } catch (err) { error.value = err.message }
 }
 
-// 整体保存：保留 settings，只替换 providers 列表
 async function saveAll(next) {
   const cfg = await get('/admin/api/config')
   await put('/admin/api/config', { settings: cfg.settings, providers: next })
@@ -164,14 +249,12 @@ async function saveAll(next) {
 function openNew() {
   editing.value = null
   Object.assign(form, emptyForm())
-  for (const c of caps) form.quota[c] = { unit: c === 'short' ? 'count' : 'hour', monthly: c === 'short' ? 5000 : 5, unlimited: false }
   dialogError.value = ''
   dialogOpen.value = true
 }
 function openEdit(p) {
   editing.value = p
-  const f = toForm(p)
-  Object.assign(form, f)
+  Object.assign(form, toForm(p))
   dialogError.value = ''
   dialogOpen.value = true
 }
@@ -179,6 +262,9 @@ async function commit() {
   dialogError.value = ''
   if (!form.name.trim()) { dialogError.value = '请填写名称'; return }
   if (!caps.some((c) => form.caps[c])) { dialogError.value = '至少选择一种能力'; return }
+  if (form.type === 'tencent' && form.secretSource === 'file' && !form.secretFile.trim()) {
+    dialogError.value = '请填写密钥文件路径'; return
+  }
   if (rows.value.some((p) => p.name === form.name.trim() && (!editing.value || p.name !== editing.value.name))) {
     dialogError.value = '该名称已存在'; return
   }
