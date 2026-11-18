@@ -120,10 +120,10 @@
     <div v-if="secret" class="modal">
       <div class="dialog" role="dialog" aria-modal="true">
         <h2>请保存明文密钥</h2>
-        <p class="note">关闭后无法再次查看。请立即复制到调用方配置中。</p>
-        <code class="secret">{{ secret }}</code>
+        <p class="note">关闭后无法再次查看。点击密钥或下方按钮即可复制。</p>
+        <code id="secret-text" class="secret secret-copyable" title="点击复制" @click="copySecret">{{ secret }}</code>
         <div class="actions">
-          <button type="button" class="primary" @click="copySecret">{{ copied ? '已复制' : '复制密钥' }}</button>
+          <button type="button" class="primary" @click="copySecret">{{ copied ? '已复制 ✓' : '复制密钥' }}</button>
           <button type="button" @click="secret = ''">我已保存，关闭</button>
         </div>
       </div>
@@ -233,7 +233,45 @@ async function revoke(row, event) {
 }
 
 async function copySecret() {
-  try { await navigator.clipboard.writeText(secret.value); copied.value = true } catch { /* 忽略 */ }
+  const text = secret.value
+  if (!text) return
+  try {
+    // 安全上下文（localhost / https）优先用异步 API
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      legacyCopy(text)
+    }
+    copied.value = true
+  } catch {
+    // 失败则回退到选中文本，让用户手动 Ctrl+C
+    selectSecret()
+    copied.value = false
+    emit('flash', '自动复制被浏览器拦截，已为你选中密钥，请按 Ctrl+C')
+  }
+}
+
+function legacyCopy(text) {
+  const ta = document.createElement('textarea')
+  ta.value = text
+  ta.setAttribute('readonly', '')
+  ta.style.position = 'fixed'
+  ta.style.opacity = '0'
+  document.body.appendChild(ta)
+  ta.select()
+  const ok = document.execCommand('copy')
+  document.body.removeChild(ta)
+  if (!ok) throw new Error('copy failed')
+}
+
+function selectSecret() {
+  const el = document.getElementById('secret-text')
+  if (!el) return
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  const sel = window.getSelection()
+  sel.removeAllRanges()
+  sel.addRange(range)
 }
 
 onMounted(load)

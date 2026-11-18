@@ -724,6 +724,15 @@ def create_app(
     async def favicon_ico_route() -> Response:
         return Response(content=favicon_ico, media_type="image/x-icon")
 
+    # 新 logo URL：浏览器对 /favicon.ico 的缓存很顽固，换路径强制拉新图标。
+    @app.get("/logo.svg", include_in_schema=False)
+    async def logo_svg_route() -> Response:
+        return Response(content=favicon_svg, media_type="image/svg+xml")
+
+    @app.get("/logo.ico", include_in_schema=False)
+    async def logo_ico_route() -> Response:
+        return Response(content=favicon_ico, media_type="image/x-icon")
+
     # ------------------------------------------------------------------ #
     # SPA 入口：history 路由的任意前端路径都回 index.html。
     # 注册在所有 API 路由之后，由 FastAPI 的注册顺序保证 API 优先匹配。
