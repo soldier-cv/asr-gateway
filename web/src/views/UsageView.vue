@@ -28,8 +28,6 @@
         </label>
       </div>
 
-      <p class="note">统计口径：成功调用次数（token_usage 流水），与「厂商额度」标签页展示的月度配额是两套独立数据。</p>
-
       <div class="summary-row">
         <div class="summary-card"><span>区间内总调用</span><b>{{ report.total ?? '—' }}</b><small>{{ report.from }} 至 {{ report.to }}</small></div>
         <div class="summary-card" v-for="cap in report.by_capability" :key="cap.key">
@@ -57,14 +55,13 @@
               <div class="share"><div class="bar"><span :style="{ width: Math.round(item.share * 100) + '%' }"></span></div><small>{{ Math.round(item.share * 100) }}%</small></div>
             </td>
           </tr>
-          <tr v-if="!report.breakdown.length"><td colspan="3">暂无数据</td></tr>
+          <tr v-if="!(report.breakdown || []).length"><td colspan="3">暂无数据</td></tr>
         </tbody>
       </table></div>
     </div>
 
     <!-- 厂商额度：月度配额快照 -->
     <div v-else class="usage-panel">
-      <p class="note">各厂商账号的当月额度快照。本地逐笔记账，每日与厂商远端对账取较大值；每月 1 日重置。</p>
       <div class="scroll"><table>
         <thead><tr><th>账号</th><th>能力</th><th>已用</th><th>额度</th><th>剩余</th><th>重置日</th></tr></thead>
         <tbody>

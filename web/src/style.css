@@ -47,6 +47,24 @@ input[type="text"], input[type="password"], input[type="number"], input[type="da
 }
 input:focus, select:focus { border-color: var(--accent); }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 15px; height: 15px; }
+
+/* select 统一：去掉各平台原生箭头，用主题色 SVG 箭头，避免系统默认样式参差不齐 */
+select {
+  appearance: none; -webkit-appearance: none; -moz-appearance: none;
+  padding-right: 34px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23c8ea80' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center;
+}
+select option { background: var(--panel); color: var(--ink); }
+label.inline { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
+label.cap-check { display: inline-flex; align-items: center; gap: 7px; }
+label.cap-check small, .quota-name small { color: var(--muted); font-size: .75rem; }
+
+/* 提供商编辑弹窗：额度按业务逐行编辑 */
+.quota-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.quota-row { display: grid; grid-template-columns: 120px 90px 1fr 80px; gap: 8px; align-items: center; }
+.quota-name { font-size: 13px; color: var(--ink); font-weight: 600; }
+.quota-row select { padding-right: 30px; }
 button {
   background: var(--panel-3); border: 1px solid transparent;
   border-radius: var(--radius-md); padding: 9px 14px; cursor: pointer;
