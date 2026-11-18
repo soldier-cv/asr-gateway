@@ -23,6 +23,14 @@
         <div><label>上传上限（MB）</label><input v-model.number="settings.max_upload_mb" type="number" min="1" step="1"></div>
         <div><label>对账间隔（小时）</label><input v-model.number="reconcileHours" type="number" min="1" step="1"></div>
       </div>
+
+      <h3>令牌计价规则</h3>
+      <div class="grid-2">
+        <div><label>短音频（点/次）</label><input v-model.number="billing.short_per_call" type="number" min="0" step="0.1"></div>
+        <div><label>实时流（点/分钟）</label><input v-model.number="billing.stream_per_minute" type="number" min="0" step="0.1"></div>
+        <div><label>录音文件（点/分钟）</label><input v-model.number="billing.file_per_minute" type="number" min="0" step="0.1"></div>
+      </div>
+
       <div class="actions"><button class="primary" type="submit" :disabled="busy">保存配置</button></div>
     </form>
   </section>
@@ -36,6 +44,7 @@ import AppSelect from '../components/AppSelect.vue'
 
 const emit = defineEmits(['flash'])
 const settings = reactive({})
+const billing = reactive({ short_per_call: 1, stream_per_minute: 1, file_per_minute: 1 })
 const reconcileEnabled = ref('true')
 const reconcileHours = ref(24)
 const error = ref('')
@@ -51,6 +60,10 @@ async function load() {
     const rec = (cfg.settings || {}).reconcile || {}
     reconcileEnabled.value = rec.enabled ? 'true' : 'false'
     reconcileHours.value = rec.interval_hours || 24
+    const b = (cfg.settings || {}).token_billing || {}
+    billing.short_per_call = b.short_per_call ?? 1
+    billing.stream_per_minute = b.stream_per_minute ?? 1
+    billing.file_per_minute = b.file_per_minute ?? 1
   } catch (err) { error.value = err.message }
 }
 
@@ -64,6 +77,11 @@ async function save() {
     s.reconcile = s.reconcile || {}
     s.reconcile.enabled = reconcileEnabled.value === 'true'
     s.reconcile.interval_hours = Number(reconcileHours.value)
+    s.token_billing = {
+      short_per_call: Number(billing.short_per_call),
+      stream_per_minute: Number(billing.stream_per_minute),
+      file_per_minute: Number(billing.file_per_minute),
+    }
     await put('/admin/api/config', { settings: s, providers: cfg.providers || [] })
     emit('flash', '配置已保存并生效')
     await load()

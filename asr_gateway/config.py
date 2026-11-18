@@ -156,6 +156,34 @@ class ReconcileSettings:
 
 
 @dataclass(frozen=True)
+class TokenBilling:
+    """令牌额度的计价规则（方案 A：按能力全局，网关级统一）。
+
+    令牌只暴露一个统一的「点数」额度；每次调用按能力和真实用量换算成点数扣减。
+    厂商侧差异（count / hour）由本规则吸收，调用方无需理解。
+
+    - short：按次，每次扣 ``per_call`` 点；
+    - stream / file：按时长，每 60 秒扣 ``per_minute`` 点（不足一分钟按比例）。
+
+    默认 1 点/次、1 点/分钟，与厂商计量口径线性对齐（hour × 60 = 分钟）。
+    """
+
+    short_per_call: float = 1.0
+    stream_per_minute: float = 1.0
+    file_per_minute: float = 1.0
+
+    def points_for(self, capability: str, *, seconds: float = 0.0) -> float:
+        """把一次调用的真实用量换算成点数。"""
+        if capability == "short":
+            return max(0.0, self.short_per_call)
+        if capability == "stream":
+            return max(0.0, seconds) / 60.0 * max(0.0, self.stream_per_minute)
+        if capability == "file":
+            return max(0.0, seconds) / 60.0 * max(0.0, self.file_per_minute)
+        return 0.0
+
+
+@dataclass(frozen=True)
 class Settings:
     on_quota_exhausted: str = "failover"  # failover | strict
     on_quota_exhausted_by_biz: Mapping[str, str] = field(default_factory=dict)
@@ -168,6 +196,7 @@ class Settings:
     database_path: str = "data/asr_gateway.db"
     audit_retention_days: int = 30  # 审计日志保留天数，<=0 表示不自动清理
     reconcile: ReconcileSettings = field(default_factory=ReconcileSettings)
+    token_billing: TokenBilling = field(default_factory=TokenBilling)
 
     def quota_policy(self, biz: str) -> str:
         """某业务额度用尽时的策略：failover（默认，自动切下一家）或 strict（首选即报错）。"""
@@ -275,6 +304,14 @@ def _parse_settings(raw: Any) -> Settings:
         interval_hours=_as_number(rec_raw.get("interval_hours", 24.0), field_name="reconcile.interval_hours"),
         biz_map={str(k): str(v) for k, v in biz_map.items()},
     )
+    billing_raw = raw.get("token_billing") or {}
+    if not isinstance(billing_raw, Mapping):
+        raise ConfigError("settings.token_billing 必须是 mapping")
+    billing = TokenBilling(
+        short_per_call=max(0.0, _as_number(billing_raw.get("short_per_call", 1.0), field_name="token_billing.short_per_call")),
+        stream_per_minute=max(0.0, _as_number(billing_raw.get("stream_per_minute", 1.0), field_name="token_billing.stream_per_minute")),
+        file_per_minute=max(0.0, _as_number(billing_raw.get("file_per_minute", 1.0), field_name="token_billing.file_per_minute")),
+    )
     return Settings(
         on_quota_exhausted=policy,
         on_quota_exhausted_by_biz=by_biz,
@@ -293,6 +330,7 @@ def _parse_settings(raw: Any) -> Settings:
         database_path=str(raw.get("database_path", "data/asr_gateway.db")),
         audit_retention_days=int(_as_number(raw.get("audit_retention_days", 30.0), field_name="audit_retention_days")),
         reconcile=reconcile,
+        token_billing=billing,
     )
 
 
@@ -676,6 +714,11 @@ def pool_to_raw(pool: PoolConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]
             "enabled": s.reconcile.enabled,
             "interval_hours": s.reconcile.interval_hours,
             "biz_map": dict(s.reconcile.biz_map),
+        },
+        "token_billing": {
+            "short_per_call": s.token_billing.short_per_call,
+            "stream_per_minute": s.token_billing.stream_per_minute,
+            "file_per_minute": s.token_billing.file_per_minute,
         },
     }
     providers_raw: list[dict[str, Any]] = []

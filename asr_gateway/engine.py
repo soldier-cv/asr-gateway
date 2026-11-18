@@ -45,7 +45,11 @@ class Engine:
         self.store.init_schema()
         self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)
         pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
-        self.tokens = TokenService(self.store)
+        # 计价规则从当前配置动态读取，配置面板保存后立即生效（热重载感知）。
+        self.tokens = TokenService(
+            self.store,
+            billing=lambda: self.config.snapshot().settings.token_billing,
+        )
         # 管理面：用户名+口令 + 会话（与数据面令牌完全独立）
         from .admin_auth import AdminService
 

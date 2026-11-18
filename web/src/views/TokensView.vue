@@ -11,7 +11,7 @@
       <div class="grid">
         <div><label>令牌名称</label><input v-model="form.name" type="text" required maxlength="64" placeholder="例如：采数盒"></div>
         <div><label>所属业务</label><input v-model="form.business" type="text" required maxlength="64" placeholder="用于归类与统计"></div>
-        <div><label>月度上限（次）</label><input v-model="form.monthly_limit" type="number" min="0" step="1" placeholder="不限"></div>
+        <div><label>月度额度（点，留空不限）</label><input v-model="form.monthly_limit" type="number" min="0" step="1" placeholder="不限"></div>
         <div><label>实时并发上限</label><input v-model.number="form.max_concurrent_stream" type="number" min="0" step="1" required></div>
       </div>
       <div class="scope-picker">
@@ -74,7 +74,7 @@
         <div class="token-usage">
           <div class="usage-line">
             <span class="meta-label">本月用量</span>
-            <strong>{{ row.used }}</strong> / <span>{{ row.unlimited ? '不限' : row.monthly_limit + ' 次' }}</span>
+            <strong>{{ row.used }}</strong> / <span>{{ row.unlimited ? '不限' : row.monthly_limit + ' 点' }}</span>
             <span v-if="row.inflight" class="inflight">进行中 {{ row.inflight }}</span>
           </div>
           <div class="bar" :class="barClass(row)"><span :style="{ width: barWidth(row) + '%' }"></span></div>
@@ -89,7 +89,7 @@
           <div class="editor-title">编辑令牌设置</div>
           <div class="grid">
             <div>
-              <label>月度上限（次，留空为不限）</label>
+              <label>月度额度（点，留空为不限）</label>
               <input v-model="drafts[row.id].limit" type="number" min="0" step="1" placeholder="不限">
             </div>
             <div>

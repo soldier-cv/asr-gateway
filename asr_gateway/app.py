@@ -385,7 +385,7 @@ def create_app(
                 declared_format=format,
                 sample_rate=sample_rate,
             )
-            call.permit.commit()
+            call.permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
             return result
         finally:
             call.permit.release()
@@ -424,7 +424,7 @@ def create_app(
                 language=language,
                 declared_format=format,
             )
-            call.permit.commit()
+            call.permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
             return result
         finally:
             call.permit.release()

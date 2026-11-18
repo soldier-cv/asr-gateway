@@ -24,6 +24,12 @@ DEFAULT_SETTINGS_RAW: dict[str, Any] = {
         "interval_hours": 24.0,
         "biz_map": {"stream": "asr_rt", "file": "asr_rec"},
     },
+    # 令牌统一点数额度的计价规则（按能力全局）
+    "token_billing": {
+        "short_per_call": 1.0,
+        "stream_per_minute": 1.0,
+        "file_per_minute": 1.0,
+    },
 }
 
 DEFAULT_PROVIDERS_RAW: list[dict[str, Any]] = [

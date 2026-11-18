@@ -206,12 +206,10 @@ class ASRService:
                 logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
                 await session.close()
                 continue
-            # 连接已建立：告知客户端由谁提供服务。令牌额度在会话建立时入账，失败切换厂商不重复记。
+            # 连接已建立：告知客户端由谁提供服务。令牌点数在会话结束后按真实时长入账。
             await self._safe_send(
                 websocket, {"type": "ready", "provider": spec.name, "provider_type": spec.type}
             )
-            if permit is not None:
-                permit.commit()
             try:
                 text = await self._pump(websocket, session, settings)
             except ProviderError as exc:
@@ -223,6 +221,8 @@ class ASRService:
             finally:
                 await session.close()
             seconds = max(0.0, float(getattr(session, "audio_seconds", 0.0)))
+            if permit is not None:
+                permit.commit(seconds=seconds)
             await self.quota.commit(reservation, actual_base=seconds, duration_seconds=seconds)
             await self._safe_send(
                 websocket,

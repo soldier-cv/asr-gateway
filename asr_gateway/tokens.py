@@ -4,7 +4,7 @@
 
 * scope    决定能用哪一种能力（short / file / stream）
 * business 决定这枚令牌记在哪个业务名下（展示与归类，不共享额度）
-* limits   决定烧多快：月度成功次数，以及实时并发上限
+* limits   决定烧多快：月度点数额度（按能力计价规则换算），以及实时并发上限
 
 管理面用另一把 ADMIN_TOKEN，不走这张表。agent 令牌的哈希对不上管理令牌，
 管理路由在进入任何令牌逻辑之前就拒绝它。
@@ -182,7 +182,7 @@ def parse_patch(body: Any) -> dict[str, Any]:
 class Permit:
     """一次已通过的鉴权。legacy / 未预占的许可什么都不记。"""
 
-    def commit(self) -> None:
+    def commit(self, *, seconds: float = 0.0) -> None:
         return None
 
     def release(self) -> None:
@@ -210,10 +210,10 @@ class TokenPermit(Permit):
         self._reserved = reserved
         self._stream = stream_held
 
-    def commit(self) -> None:
+    def commit(self, *, seconds: float = 0.0) -> None:
         if not self._reserved or self.capability is None:
             return
-        self._service.commit_usage(self.token_id, self.capability, self.month)
+        self._service.commit_usage(self.token_id, self.capability, self.month, seconds=seconds)
         self._reserved = False
 
     def release(self) -> None:
@@ -305,8 +305,20 @@ class LastUsedWriter:
 
 
 class TokenService:
-    def __init__(self, store: Store, *, env_name: str | None = None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        *,
+        env_name: str | None = None,
+        billing: Any | None = None,
+    ) -> None:
+        """``billing`` 可选：返回当前 TokenBilling 的零参可调用对象（热重载感知）。
+        未提供则用内置默认规则，保证 CLI / 旧测试无需改动。
+        """
+        from .config import TokenBilling
+
         self.store = store
+        self._billing = billing if billing is not None else (lambda: TokenBilling())
         self.env_name = normalize_token_env(env_name if env_name is not None else os.environ.get(ENV_TOKEN_ENV))
         self._inflight: dict[int, int] = {}
         self._streams: dict[int, int] = {}
@@ -445,14 +457,14 @@ class TokenService:
         used, _remaining, remaining_text, reset = self._account_snapshot(row)
         if not row["enabled"]:
             raise TokenDisabled(
-                f"令牌已停用。本月已用 {used} 次，剩余 {remaining_text}，重置日 {reset}。"
+                f"令牌已停用。本月已用 {used:g} 点，剩余 {remaining_text}，重置日 {reset}。"
             )
         scopes = list(row["scopes"])
         if capability is not None and capability not in scopes:
             shown = "、".join(scopes) if scopes else "（空）"
             raise ScopeDenied(
                 f"令牌无权调用 {capability} 能力。当前范围：{shown}。"
-                f"本月已用 {used} 次，剩余 {remaining_text}，重置日 {reset}。"
+                f"本月已用 {used:g} 点，剩余 {remaining_text}，重置日 {reset}。"
             )
         month = quota_mod.current_billing_month()
         reserved = False
@@ -477,9 +489,12 @@ class TokenService:
             stream_held=held,
         )
 
-    def commit_usage(self, token_id: int, capability: str, month: str) -> None:
+    def commit_usage(self, token_id: int, capability: str, month: str, *, seconds: float = 0.0) -> None:
+        """按计价规则把真实用量换算成点数入账。一次调用一条流水，amount 即点数。"""
+        points = self._billing().points_for(capability, seconds=seconds)
         with self._lock:
-            self.store.add_token_usage(token_id, capability, month, 1.0)
+            if points > 0:
+                self.store.add_token_usage(token_id, capability, month, points)
             self._inflight[token_id] = max(0, self._inflight.get(token_id, 0) - 1)
 
     def release_usage(self, token_id: int) -> None:
@@ -582,7 +597,7 @@ class TokenService:
         if limit is None:
             return used, None, "不限", reset
         remaining = max(0, int(limit) - used - inflight)
-        return used, remaining, f"{remaining} 次", reset
+        return used, remaining, f"{remaining} 点", reset
 
     def _reserve(self, row: dict[str, Any]) -> None:
         limit = row["monthly_limit"]
@@ -593,7 +608,7 @@ class TokenService:
                 reset = quota_mod.next_reset_date()
                 remaining = max(0, int(limit) - used - inflight)
                 raise QuotaExceeded(
-                    f"令牌月度额度已用尽：已用 {used} 次，上限 {int(limit)} 次，剩余 {remaining} 次，"
+                    f"令牌月度额度已用尽：已用 {used:g} 点，上限 {int(limit)} 点，剩余 {remaining} 点，"
                     f"重置日 {reset}。此限制在令牌上，不会切换厂商账号。"
                 )
             self._inflight[row["id"]] = inflight + 1
@@ -606,7 +621,7 @@ class TokenService:
                 used, _remaining, remaining_text, reset = self._account_snapshot_locked(row)
                 raise ConcurrentLimit(
                     f"实时并发已达上限：当前 {active} 路，上限 {limit} 路，剩余并发 0。"
-                    f"请结束已有会话后再试。重置日 {reset}。本月已用 {used} 次，剩余 {remaining_text}。"
+                    f"请结束已有会话后再试。重置日 {reset}。本月已用 {used:g} 点，剩余 {remaining_text}。"
                 )
             self._streams[row["id"]] = active + 1
 
@@ -620,7 +635,7 @@ class TokenService:
         if limit is None:
             return used, None, "不限", reset
         remaining = max(0, int(limit) - used - inflight)
-        return used, remaining, f"{remaining} 次", reset
+        return used, remaining, f"{remaining} 点", reset
 
 
 def legacy_key_matches(store: Store, raw: str | None) -> bool:

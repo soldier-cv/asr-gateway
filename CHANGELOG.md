@@ -18,8 +18,10 @@
 - 管理面 `GET /admin/api/usage/calls`：按时间区间（1..365 天）、维度（令牌/业务）、可选令牌过滤聚合调用流水，返回逐日序列与占比；`GET /admin/api/audit` 支持 `since` 时间过滤。
 - 控制台「用量」页重构为两个标签：「调用用量」（区间 + 维度 + 令牌过滤、趋势图、明细占比）与「厂商额度」（月度配额快照）。
 - 控制台统一枚举中文展示：`web/src/labels.js` 集中维护能力（短音频/长音频/实时流）、额度策略、审计事件与结果的人话标签，以及时间格式化。
+- 令牌统一点数额度：调用方只认一个数字，按能力全局计价规则（short 点/次、stream/file 点/分钟）把真实用量换算成点数扣减，厂商 count/hour 口径由网关吸收；规则在配置面板可调，默认 1 点/次、1 点/分钟。敞口在 `token_usage.amount` 存点数，无需 DB 迁移。
 
 ### Changed
+- **BREAKING** 令牌 `monthly_limit` 语义从「成功次数」改为「点数」，字段名保持不变；失败调用不扣点，stream 改为会话结束后按真实时长扣点。
 - **BREAKING** Web 控制台不再是单文件 HTML；旧的 localStorage 令牌机制移除，改服务端会话 Cookie。
 - **BREAKING** 配置从 `providers.yaml` / env 迁到数据库 + 页面配置面板，热生效；`providers.yaml` 退化为可选首次种子。
 - **BREAKING** 存储层改为 SQLAlchemy ORM，默认 sqlite，`DATABASE_URL` 可切 PostgreSQL/MySQL（需装驱动）。
