@@ -395,19 +395,24 @@ class TencentProvider(ASRProvider):
     # ------------------------------------------------------------------ #
     # 对账：GetUsageByDate
     # ------------------------------------------------------------------ #
-    async def fetch_remote_usage(self, biz: str, *, remote_biz: str, day: str) -> float | None:
+    async def fetch_remote_usage(
+        self, biz: str, *, remote_biz: str, start_date: str, end_date: str
+    ) -> float | None:
         """GetUsageByDate 对账：返回远端统计用量（基准单位：count 或 second）。
 
         任务书要求 BizNameList=[asr_rt, asr_rec]：实时语音识别与录音文件识别。
         一句话识别（short，按次）在该接口中无对应统计项，只能靠本地计量。
         Duration 字段按秒处理（可用 options.usage_duration_unit=hour 覆盖）。
+        查询区间是本月至今日（start_date=本月1日），与写入的月度校准口径一致。
         """
         from tencentcloud.asr.v20190614 import models
 
         if not remote_biz:
             return None
         req = models.GetUsageByDateRequest()
-        req.from_json_string(json.dumps({"StartDate": day, "EndDate": day, "BizNameList": [remote_biz]}))
+        req.from_json_string(
+            json.dumps({"StartDate": start_date, "EndDate": end_date, "BizNameList": [remote_biz]})
+        )
         resp = await self._call(req, "GetUsageByDate")
         info_list = getattr(getattr(resp, "Data", None), "UsageByDateInfoList", None) or []
         quota = self.spec.quota_for(biz)
@@ -419,6 +424,9 @@ class TencentProvider(ASRProvider):
             raw = float(getattr(info, "Duration", 0) or 0)
             return raw if self.usage_duration_unit == "second" else raw * 3600.0
         return None
+
+    def close_sync(self) -> None:
+        self._client = None
 
     async def aclose(self) -> None:
         self._client = None

@@ -25,7 +25,7 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { post } from '../api'
-import { refreshAuth } from '../auth'
+import { auth, refreshAuth } from '../auth'
 
 const username = ref('')
 const password = ref('')
@@ -37,8 +37,12 @@ async function submit() {
   error.value = ''
   busy.value = true
   try {
-    await post('/admin/api/login', { username: username.value.trim(), password: password.value })
+    const result = await post('/admin/api/login',
+      { username: username.value.trim(), password: password.value },
+      { keepSessionOn401: true })  // 口令错误返回 401，属于凭证校验失败，不触发会话跳转
     await refreshAuth()
+    // 后端在管理员用生成的初始口令登录时返回 must_change=true，交由 AppShell 强制改密。
+    auth.mustChange = !!(result && result.must_change)
     router.push('/dashboard')
   } catch (err) {
     error.value = err.message

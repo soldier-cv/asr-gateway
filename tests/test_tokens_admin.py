@@ -1,6 +1,6 @@
 """令牌发放、管理面隔离、对抗场景。
 
-数据面只认 tokens 表。管理面只认 ADMIN_TOKEN。两边的错误码分开。
+数据面只认 tokens 表；管理面只认登录会话 Cookie。两边的错误码分开。
 """
 
 from __future__ import annotations
@@ -20,9 +20,11 @@ from asr_gateway.apikeys import hash_api_key, main as apikeys_main
 from asr_gateway.errors import ConcurrentLimit, ErrorCode, TokenDisabled
 from asr_gateway.providers.base import ProviderError
 from asr_gateway.quota import current_billing_month, next_reset_date
-from support import FAKE_ENV, FAKES, behavior, build_engine, make_wav, run, tenant_provider, write_config
+from support import (
+    FAKE_ENV, FAKES, admin_cookies, behavior, build_engine, configure_test_admin,
+    make_wav, run, tenant_provider, write_config,
+)
 
-ADMIN = "pytest-admin-token"
 BIZ = "采数盒语音"
 START = {"type": "start", "format": "pcm", "sample_rate": 16000, "channels": 1}
 
@@ -39,13 +41,14 @@ def _providers() -> list[dict]:
     ]
 
 
-def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_admin: bool = True):
     from asr_gateway.app import create_app
 
     monkeypatch.setattr("asr_gateway.engine.load_dotenv", lambda *args, **kwargs: {})
     monkeypatch.setenv("ASR_GATEWAY_API_KEY", "")
     monkeypatch.setenv("ASR_GATEWAY_TOKEN_ENV", "test")
-    monkeypatch.setenv("ADMIN_TOKEN", ADMIN)
+    if with_admin:
+        configure_test_admin(monkeypatch)
     for key, value in FAKE_ENV.items():
         monkeypatch.setenv(key, value)
     cfg = write_config(
@@ -61,10 +64,6 @@ def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
 
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {ADMIN}"}
-
-
 def issue(client: TestClient, **overrides) -> dict:
     body = {
         "name": "box",
@@ -74,7 +73,7 @@ def issue(client: TestClient, **overrides) -> dict:
         "max_concurrent_stream": 1,
     }
     body.update(overrides)
-    resp = client.post("/admin/api/tokens", headers=admin_headers(), json=body)
+    resp = client.post("/admin/api/tokens", cookies=admin_cookies(client), json=body)
     assert resp.status_code == 201, resp.text
     return resp.json()
 
@@ -144,7 +143,7 @@ def test_issue_revoke_enable_lifecycle(tmp_path, monkeypatch):
         assert created["enabled"] is True
         assert created["last_used_at"] is None
 
-        listed = client.get("/admin/api/tokens", headers=admin_headers())
+        listed = client.get("/admin/api/tokens", cookies=admin_cookies(client))
         assert listed.status_code == 200
         body = listed.json()
         assert raw not in listed.text
@@ -154,7 +153,7 @@ def test_issue_revoke_enable_lifecycle(tmp_path, monkeypatch):
 
         stopped = client.patch(
             f"/admin/api/tokens/{created['id']}",
-            headers=admin_headers(),
+            cookies=admin_cookies(client),
             json={"enabled": False},
         )
         assert stopped.status_code == 200
@@ -166,7 +165,7 @@ def test_issue_revoke_enable_lifecycle(tmp_path, monkeypatch):
 
         resumed = client.patch(
             f"/admin/api/tokens/{created['id']}",
-            headers=admin_headers(),
+            cookies=admin_cookies(client),
             json={"enabled": True, "monthly_limit": 4},
         )
         assert resumed.status_code == 200
@@ -175,18 +174,19 @@ def test_issue_revoke_enable_lifecycle(tmp_path, monkeypatch):
         assert ok.status_code == 200, ok.text
         assert ok.json()["text"].startswith("transcript-from-tencent-acc")
 
-        missing = client.delete("/admin/api/tokens/99999", headers=admin_headers())
+        missing = client.delete("/admin/api/tokens/99999", cookies=admin_cookies(client))
         assert_error(missing, 404, str(ErrorCode.NOT_FOUND))
-        revoked = client.delete(f"/admin/api/tokens/{created['id']}", headers=admin_headers())
+        revoked = client.delete(f"/admin/api/tokens/{created['id']}", cookies=admin_cookies(client))
         assert revoked.status_code == 200
         assert revoked.json() == {"id": created["id"], "revoked": True}
         assert_error(short_call(client, raw), 401, str(ErrorCode.UNAUTHORIZED))
-        again = client.delete(f"/admin/api/tokens/{created['id']}", headers=admin_headers())
+        again = client.delete(f"/admin/api/tokens/{created['id']}", cookies=admin_cookies(client))
         assert_error(again, 404, str(ErrorCode.NOT_FOUND))
 
 
 def test_plaintext_is_not_stored_and_comes_from_secrets(tmp_path, monkeypatch):
-    monkeypatch.setattr("asr_gateway.tokens.secrets.token_urlsafe", lambda n: "A" * 43 if n == 32 else "bad")
+    # 只固定令牌生成，不能碰 secrets 模块（会话 token 也用它，会导致重复主键）。
+    monkeypatch.setattr("asr_gateway.tokens.generate_token", lambda env="live": "asr_test_" + ("A" * 43))
     app = make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         created = issue(client, name="once")
@@ -197,7 +197,7 @@ def test_plaintext_is_not_stored_and_comes_from_secrets(tmp_path, monkeypatch):
         assert row["key_hash"] == hashlib.sha256(raw.encode()).hexdigest()
         assert row["key_hash"] != raw
         assert_plaintext_absent(store, raw)
-        listed = client.get("/admin/api/tokens", headers=admin_headers()).text
+        listed = client.get("/admin/api/tokens", cookies=admin_cookies(client)).text
         assert raw not in listed
         assert row["key_hash"] not in listed
 
@@ -254,7 +254,7 @@ def test_two_tokens_same_business_do_not_share_quota(tmp_path, monkeypatch):
         blocked = assert_error(short_call(client, alpha["token"]), 429, str(ErrorCode.QUOTA_EXCEEDED))
         assert "剩余" in blocked["message"]
         assert short_call(client, beta["token"]).status_code == 200
-        view = client.get("/usage", headers=admin_headers()).json()
+        view = client.get("/usage", cookies=admin_cookies(client)).json()
         by_name = {item["name"]: item for item in view["tokens"]}
         assert by_name["alpha"]["used"] == 1
         assert by_name["alpha"]["remaining"] == 0
@@ -274,7 +274,7 @@ def test_provider_failure_does_not_consume_token_quota(tmp_path, monkeypatch):
         behavior("tencent-acc2", failures=[ProviderError("boom", retryable=True)])
         failed = short_call(client, created["token"])
         assert failed.status_code >= 500
-        view = client.get("/admin/api/tokens", headers=admin_headers()).json()["tokens"]
+        view = client.get("/admin/api/tokens", cookies=admin_cookies(client)).json()["tokens"]
         assert view[0]["used"] == 0
         assert view[0]["inflight"] == 0
         ok = short_call(client, created["token"])
@@ -356,7 +356,7 @@ def test_ws_policy_failure_after_start_drops_audio(tmp_path, monkeypatch):
         disabled = issue(client, name="off", scopes=["stream"])
         client.patch(
             f"/admin/api/tokens/{disabled['id']}",
-            headers=admin_headers(),
+            cookies=admin_cookies(client),
             json={"enabled": False},
         )
         _assert_ws_rejected(client, disabled["token"], audio, str(ErrorCode.TOKEN_DISABLED))
@@ -391,7 +391,7 @@ def test_revoked_key_fails_immediately_on_new_connections(tmp_path, monkeypatch)
         created = issue(client, scopes=["short", "stream"])
         raw = created["token"]
         assert short_call(client, raw).status_code == 200
-        client.delete(f"/admin/api/tokens/{created['id']}", headers=admin_headers())
+        client.delete(f"/admin/api/tokens/{created['id']}", cookies=admin_cookies(client))
         assert_error(short_call(client, raw), 401, str(ErrorCode.UNAUTHORIZED))
         calls = FAKES["tencent-acc1"].calls
         with client.websocket_connect("/v1/asr/stream", headers={"X-API-Key": raw}) as ws:
@@ -459,7 +459,7 @@ def test_admin_plane_rejects_agent_keys(tmp_path, monkeypatch):
             )
             assert random_bearer.status_code == 401
 
-            mixed = {"X-API-Key": raw, "Authorization": f"Bearer {ADMIN}"}
+            mixed = {"X-API-Key": raw, "Authorization": "Bearer not-a-data-key"}
             agent = client.request(method, path, headers=mixed, **({"json": payload} if payload else {}))
             err = assert_error(agent, 403, str(ErrorCode.FORBIDDEN))
             assert err["message"] == "agent 令牌不能访问管理接口"
@@ -483,8 +483,8 @@ def test_admin_plane_rejects_agent_keys(tmp_path, monkeypatch):
         assert short_call(client, raw).status_code == 200
         # 被停用的令牌：数据面按 TOKEN_DISABLED 拒绝，管理面仍识别为 agent 凭证 403
         assert_error(short_call(client, legacy), 403, str(ErrorCode.TOKEN_DISABLED))
-        assert_error(short_call(client, ADMIN), 401, str(ErrorCode.UNAUTHORIZED))
-        still = client.get("/admin/api/tokens", headers=admin_headers())
+        assert_error(short_call(client, "not-a-data-key"), 401, str(ErrorCode.UNAUTHORIZED))
+        still = client.get("/admin/api/tokens", cookies=admin_cookies(client))
         assert still.status_code == 200
         assert any(item["id"] == token_id and item["enabled"] for item in still.json()["tokens"])
 
@@ -548,40 +548,15 @@ def test_last_used_at_is_async_and_thread_safe(tmp_path, monkeypatch):
         run(engine.aclose())
 
 
-def test_admin_token_file_mode_and_env_override(tmp_path, monkeypatch):
-    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
-    path = tmp_path / "secrets" / "admin_token"
-    engine = _direct_engine(tmp_path, monkeypatch, admin_token_path=path)
-    try:
-        assert path.is_file()
-        assert path.stat().st_mode & 0o777 == 0o600
-        first = path.read_bytes()
-        stamp = path.stat().st_mtime_ns
-        assert engine.admin_token == first.decode().strip()
-        assert "\n" not in engine.admin_token
-    finally:
-        run(engine.aclose())
-
-    again = _direct_engine(tmp_path / "second", monkeypatch, admin_token_path=path)
-    try:
-        assert path.read_bytes() == first
-        assert path.stat().st_mtime_ns == stamp
-        assert again.admin_token == engine.admin_token
-    finally:
-        run(again.aclose())
-
+def test_no_static_admin_token_backdoor(tmp_path, monkeypatch):
+    """静态管理令牌已彻底移除：即使 env 配了也不能访问管理接口。"""
     monkeypatch.setenv("ADMIN_TOKEN", "env-admin-wins")
-    other = tmp_path / "unused" / "admin_token"
-    override = build_engine(
-        tmp_path / "env",
-        providers=_providers(),
-        admin_token_path=other,
-    )
-    try:
-        assert override.admin_token == "env-admin-wins"
-        assert not other.exists()
-    finally:
-        run(override.aclose())
+    configure_test_admin(monkeypatch)
+    app = make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        denied = client.get("/admin/api/tokens", headers={"Authorization": "Bearer env-admin-wins"})
+        assert_error(denied, 401, str(ErrorCode.UNAUTHORIZED))
+        assert client.get("/admin/api/tokens", cookies=admin_cookies(client)).status_code == 200
 
 
 def test_cli_prints_plaintext_once(tmp_path, monkeypatch, capsys):
@@ -702,6 +677,12 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert server.started, "临时 uvicorn 没有起来"
 
+        # 管理面没有静态令牌：先用测试管理员登录，拿到会话 Cookie 再传给 curl。
+        # 这里用同一个 app 的 TestClient 登录（会话存在 Engine 内存/库中，跨客户端有效）。
+        with TestClient(app) as api_client:
+            session_cookie = admin_cookies(api_client)
+        cookie_header = "Cookie: " + "; ".join(f"{k}={v}" for k, v in session_cookie.items())
+
         status, text = _curl(
             port,
             [
@@ -709,7 +690,7 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
                 "POST",
                 f"http://127.0.0.1:{port}/admin/api/tokens",
                 "-H",
-                f"Authorization: Bearer {ADMIN}",
+                cookie_header,
                 "-H",
                 "Content-Type: application/json",
                 "-d",
@@ -756,7 +737,7 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
                 "PATCH",
                 f"http://127.0.0.1:{port}/admin/api/tokens/{token_id}",
                 "-H",
-                f"Authorization: Bearer {ADMIN}",
+                cookie_header,
                 "-H",
                 "Content-Type: application/json",
                 "-d",
@@ -789,7 +770,7 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
                 "-H",
                 f"X-API-Key: {raw}",
                 "-H",
-                f"Authorization: Bearer {ADMIN}",
+                cookie_header,
             ],
         )
         lines.append("GET admin with agent key\n" + text)
@@ -806,7 +787,7 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
                 "DELETE",
                 f"http://127.0.0.1:{port}/admin/api/tokens/{token_id}",
                 "-H",
-                f"Authorization: Bearer {ADMIN}",
+                cookie_header,
             ],
         )
         lines.append("DELETE\n" + text)
@@ -846,16 +827,29 @@ def test_curl_issue_call_limit_revoke_chain(tmp_path, monkeypatch):
 # 首启向导：/health 声明 needs_setup，POST /setup 由用户自设管理员
 # --------------------------------------------------------------------------- #
 def test_first_time_setup_wizard(tmp_path, monkeypatch):
-    app = make_app(tmp_path, monkeypatch)
+    app = make_app(tmp_path, monkeypatch, with_admin=False)
     with TestClient(app) as client:
         assert client.get("/health").json()["needs_setup"] is True
         assert client.get("/setup").status_code == 200
         assert client.get("/auth-status").json() == {"authed": False, "username": None}
 
-        bad = client.post("/setup", json={"username": "boss", "password": "short"})
+        setup_token = (tmp_path / "setup_token").read_text(encoding="utf-8").strip()
+        assert len(setup_token) >= 20
+
+        bad_token = client.post(
+            "/setup", json={"username": "boss", "password": "strong-pass-123", "setup_token": "wrong"}
+        )
+        assert bad_token.status_code == 401, bad_token.text
+        assert client.get("/health").json()["needs_setup"] is True
+
+        bad = client.post(
+            "/setup", json={"username": "boss", "password": "short", "setup_token": setup_token}
+        )
         assert bad.status_code == 401, bad.text
 
-        resp = client.post("/setup", json={"username": "boss", "password": "strong-pass-123"})
+        resp = client.post(
+            "/setup", json={"username": "boss", "password": "strong-pass-123", "setup_token": setup_token}
+        )
         assert resp.status_code == 200, resp.text
         assert resp.json()["ok"] is True
         assert resp.json()["username"] == "boss"

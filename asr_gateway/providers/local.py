@@ -110,6 +110,13 @@ class LocalProvider(ASRProvider):
     def open_stream(self, config: StreamConfig) -> StreamSession:
         return LocalStreamSession(self, config)
 
+    def close_sync(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            finally:
+                self._client = None
+
     async def aclose(self) -> None:
         if self._client is not None:
             try:

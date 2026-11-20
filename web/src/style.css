@@ -115,7 +115,10 @@ button:disabled { opacity: .5; cursor: default; transform: none; }
 .shell-header {
   display: flex; align-items: center; justify-content: space-between;
   padding: 18px 0 14px; border-bottom: 1px solid var(--line);
+  gap: 12px; flex-wrap: wrap;
 }
+.header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.shell-user { color: var(--muted); font-size: 0.867rem; margin-right: 4px; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand-title { font-size: 1.2rem; font-weight: 650; letter-spacing: -.01em; }
 .brand-sub { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
@@ -240,7 +243,7 @@ button.ghost:hover { background: var(--panel-2); color: var(--ink); }
 .provider-card { border: 1px solid var(--line); border-radius: var(--radius-md); padding: 14px; margin-bottom: 12px; background: var(--panel-2); }
 
 /* ---------- 用量：厂商额度卡片 ---------- */
-.quota-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; }
+.quota-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 14px; }
 .quota-card {
   background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--radius-md); padding: 16px;

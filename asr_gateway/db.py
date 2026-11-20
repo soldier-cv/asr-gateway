@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -92,16 +93,23 @@ class Store:
         try:
             from alembic import command
             from alembic.config import Config
-
-            cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
-            cfg.set_main_option("sqlalchemy.url", self.url)
-            command.upgrade(cfg, "head")
-        except Exception:  # noqa: BLE001 - 迁移不可用时退回 create_all（测试/无 alembic 环境）
+        except ImportError:  # 仅在连 Alembic 都没装的极简环境下兜底
             from .orm import Base
 
             with self._lock:
                 Base.metadata.create_all(self._engine)
                 self.set_schema_version(self.SCHEMA_VERSION)
+            return
+
+        project_root = Path(__file__).resolve().parent.parent
+        cfg = Config(str(project_root / "alembic.ini"))
+        # alembic.ini 里 script_location 是相对路径；这里改成绝对路径，
+        # 否则从任意工作目录启动（如子进程/容器非 /app）都会找不到 migrations。
+        cfg.set_main_option("script_location", str(project_root / "migrations"))
+        cfg.set_main_option("sqlalchemy.url", self.url)
+        # 迁移本身失败必须暴露：静默退回 create_all 会掩盖迁移错误，
+        # 让库结构与迁移版本脱节（后续新增列永远不会被补上）。
+        command.upgrade(cfg, "head")
 
     # -- 用量流水 -----------------------------------------------------------
     def record_usage(
@@ -538,6 +546,29 @@ class Store:
         """外部（seed）写库后同步内存里的 last-seen 版本，避免误触发重载。"""
         self._config_seen_version = int(version)
 
+    def config_source(self) -> str:
+        """当前库内配置的来源：file（文件种子/默认）或 page（页面保存）。
+
+        数据库是配置真相源，但 providers.yaml 仍可作为首次种子。区分来源后：
+        只有 file 来源才允许被 providers.yaml 后续导入覆盖；page 来源在进程重启后
+        必须原样保留，否则页面保存的配置会在每次容器启动时被镜像里的 yaml 静默回滚。
+        未标记的历史库按 file 处理，兼容升级。
+        """
+        with self._session() as s:
+            row = s.get(ConfigMeta, "source")
+            if row is None:
+                return "file"
+            return "page" if int(row.value) == 1 else "file"
+
+    def set_config_source(self, source: str) -> None:
+        with self._lock, self._session() as s:
+            row = s.get(ConfigMeta, "source")
+            value = 1 if source == "page" else 0
+            if row is None:
+                s.add(ConfigMeta(key="source", value=value))
+            else:
+                row.value = value
+
     # -- 管理面用户 / 会话 --------------------------------------------------
     def list_admin_users(self) -> list[dict[str, Any]]:
         from .orm import AdminUser
@@ -585,6 +616,29 @@ class Store:
                 row.password_hash = password_hash
                 row.must_change = 1 if must_change else 0
 
+    def create_admin_if_none(self, username: str, password_hash: str, *, must_change: bool = False) -> bool:
+        """仅当库里没有任何管理员时创建，返回是否创建成功。
+
+        判空与写入在同一把锁、同一个事务里完成，消除首启向导的 TOCTOU 竞争：
+        并发的两个 /setup 请求最多只有一个能成功。
+        """
+        from .orm import AdminUser
+        from sqlalchemy import func
+
+        with self._lock, self._session() as s:
+            count = s.execute(select(func.count()).select_from(AdminUser)).scalar_one()
+            if int(count) > 0:
+                return False
+            s.add(
+                AdminUser(
+                    username=str(username),
+                    password_hash=password_hash,
+                    created_at=int(time.time()),
+                    must_change=1 if must_change else 0,
+                )
+            )
+            return True
+
     def delete_admin_user(self, username: str) -> bool:
         from .orm import AdminUser, AdminSession
 
@@ -596,13 +650,20 @@ class Store:
             s.execute(delete(AdminSession).where(AdminSession.username == str(username)))
             return True
 
+    @staticmethod
+    def _session_key(token: str | None) -> str:
+        """会话 token 只存 sha256：库泄露也不会直接拿到可用的会话凭证。"""
+        if not token:
+            return ""
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
     def create_session(self, token: str, username: str, expires_at: int) -> None:
         from .orm import AdminSession
 
         with self._lock, self._session() as s:
             s.add(
                 AdminSession(
-                    token=str(token),
+                    token=self._session_key(token),
                     username=str(username),
                     expires_at=int(expires_at),
                     created_at=int(time.time()),
@@ -612,17 +673,24 @@ class Store:
     def get_session(self, token: str) -> dict[str, Any] | None:
         from .orm import AdminSession
 
+        key = self._session_key(token)
+        if not key:
+            return None
         with self._session() as s:
-            r = s.get(AdminSession, str(token))
+            r = s.get(AdminSession, key)
             if r is None:
                 return None
-            return {"token": r.token, "username": r.username, "expires_at": int(r.expires_at)}
+            # 返回原始 token，validate_session 会把它透传给调用方（Cookie 保持原值）。
+            return {"token": token, "username": r.username, "expires_at": int(r.expires_at)}
 
     def delete_session(self, token: str) -> None:
         from .orm import AdminSession
 
+        key = self._session_key(token)
+        if not key:
+            return
         with self._lock, self._session() as s:
-            r = s.get(AdminSession, str(token))
+            r = s.get(AdminSession, key)
             if r is not None:
                 s.delete(r)
 

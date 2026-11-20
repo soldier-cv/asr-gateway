@@ -6,8 +6,8 @@
 * business 决定这枚令牌记在哪个业务名下（展示与归类，不共享额度）
 * limits   决定烧多快：月度点数额度（按能力计价规则换算），以及实时并发上限
 
-管理面用另一把 ADMIN_TOKEN，不走这张表。agent 令牌的哈希对不上管理令牌，
-管理路由在进入任何令牌逻辑之前就拒绝它。
+管理面只用「用户名+口令登录后的会话 Cookie」，完全不走这张表；数据面令牌
+出现在管理请求里一律 403，在进入任何令牌逻辑之前就被拒绝。
 
 安全：
 * 生成只用 ``secrets.token_urlsafe``
@@ -45,7 +45,6 @@ logger = logging.getLogger(__name__)
 CAPABILITIES = ("short", "file", "stream")
 TOKEN_ENVS = ("live", "test")
 ENV_TOKEN_ENV = "ASR_GATEWAY_TOKEN_ENV"
-ENV_ADMIN_TOKEN = "ADMIN_TOKEN"
 BOOTSTRAP_NAME = "env-bootstrap"
 _PREFIX_LEN = 8
 
@@ -62,42 +61,6 @@ def generate_token(env_name: str = "live") -> str:
     """``asr_<env>_<secrets.token_urlsafe(32)>``。明文只应在发放响应里出现一次。"""
     env_name = normalize_token_env(env_name)
     return f"asr_{env_name}_{secrets.token_urlsafe(32)}"
-
-
-def secret_equal(presented: str | None, expected: str | None) -> bool:
-    """常量时间比较两段秘密。空值一律失败，不抛异常。"""
-    if not presented or not expected:
-        return False
-    try:
-        return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
-    except Exception:
-        return False
-
-
-def resolve_admin_token(path: str | Path) -> str:
-    """管理令牌：环境变量优先；否则读文件；都没有就生成并落盘（权限 600）。
-
-    明文不进日志。文件权限在写入后再 chmod 一次，避免 umask 把组权限带上。
-    """
-    configured = os.environ.get(ENV_ADMIN_TOKEN, "").strip()
-    if configured:
-        return configured
-    target = Path(path)
-    if target.is_file():
-        existing = target.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
-        target.unlink()
-    token = secrets.token_urlsafe(32)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(fd, token.encode("utf-8") + b"\n")
-    finally:
-        os.close(fd)
-    os.chmod(target, 0o600)
-    logger.info("未配置 ADMIN_TOKEN，已生成管理令牌并写入 %s", target)
-    return token
 
 
 def parse_bearer(header: str | None) -> str | None:
@@ -200,27 +163,30 @@ class TokenPermit(Permit):
         capability: str | None,
         month: str,
         *,
-        reserved: bool,
+        reserved_points: float,
         stream_held: bool,
     ) -> None:
         self._service = service
         self.token_id = token_id
         self.capability = capability
         self.month = month
-        self._reserved = reserved
+        self._reserved_points = reserved_points
         self._stream = stream_held
 
     def commit(self, *, seconds: float = 0.0) -> None:
-        if not self._reserved or self.capability is None:
+        if self._reserved_points <= 0 or self.capability is None:
             return
-        self._service.commit_usage(self.token_id, self.capability, self.month, seconds=seconds)
-        self._reserved = False
+        self._service.commit_usage(
+            self.token_id, self.capability, self.month,
+            seconds=seconds, reserved_points=self._reserved_points,
+        )
+        self._reserved_points = 0.0
 
     def release(self) -> None:
-        if not self._reserved:
+        if self._reserved_points <= 0:
             return
-        self._service.release_usage(self.token_id)
-        self._reserved = False
+        self._service.release_usage(self.token_id, self._reserved_points)
+        self._reserved_points = 0.0
 
     def release_stream(self) -> None:
         if not self._stream:
@@ -311,16 +277,19 @@ class TokenService:
         *,
         env_name: str | None = None,
         billing: Any | None = None,
+        reserve_seconds: Any | None = None,
     ) -> None:
         """``billing`` 可选：返回当前 TokenBilling 的零参可调用对象（热重载感知）。
+        ``reserve_seconds``：按时长能力预占时使用的保守估算秒数（热重载感知）。
         未提供则用内置默认规则，保证 CLI / 旧测试无需改动。
         """
         from .config import TokenBilling
 
         self.store = store
         self._billing = billing if billing is not None else (lambda: TokenBilling())
+        self._reserve_seconds = reserve_seconds if reserve_seconds is not None else (lambda: 60.0)
         self.env_name = normalize_token_env(env_name if env_name is not None else os.environ.get(ENV_TOKEN_ENV))
-        self._inflight: dict[int, int] = {}
+        self._inflight: dict[int, float] = {}
         self._streams: dict[int, int] = {}
         self._lock = threading.RLock()
         self._writer = LastUsedWriter(store)
@@ -467,17 +436,17 @@ class TokenService:
                 f"本月已用 {used:g} 点，剩余 {remaining_text}，重置日 {reset}。"
             )
         month = quota_mod.current_billing_month()
-        reserved = False
+        reserved_points = 0.0
         held = False
         if capability is not None:
-            self._reserve(row)
-            reserved = True
+            reserved_points = self._estimate_points(capability)
+            self._reserve(row, reserved_points)
             try:
                 if capability == "stream":
                     self._acquire_stream(row)
                     held = True
             except Exception:
-                self.release_usage(row["id"])
+                self.release_usage(row["id"], reserved_points)
                 raise
         self._writer.touch(row["id"])
         return TokenPermit(
@@ -485,21 +454,28 @@ class TokenService:
             row["id"],
             capability,
             month,
-            reserved=reserved,
+            reserved_points=reserved_points,
             stream_held=held,
         )
 
-    def commit_usage(self, token_id: int, capability: str, month: str, *, seconds: float = 0.0) -> None:
+    def commit_usage(
+        self, token_id: int, capability: str, month: str, *,
+        seconds: float = 0.0, reserved_points: float = 1.0,
+    ) -> None:
         """按计价规则把真实用量换算成点数入账。一次调用一条流水，amount 即点数。"""
         points = self._billing().points_for(capability, seconds=seconds)
         with self._lock:
             if points > 0:
                 self.store.add_token_usage(token_id, capability, month, points)
-            self._inflight[token_id] = max(0, self._inflight.get(token_id, 0) - 1)
+            remaining = max(0.0, float(self._inflight.get(token_id, 0.0)) - float(reserved_points))
+            if remaining <= 0.0:
+                self._inflight.pop(token_id, None)
+            else:
+                self._inflight[token_id] = remaining
 
-    def release_usage(self, token_id: int) -> None:
+    def release_usage(self, token_id: int, reserved_points: float = 1.0) -> None:
         with self._lock:
-            current = self._inflight.get(token_id, 0) - 1
+            current = float(self._inflight.get(token_id, 0.0)) - float(reserved_points)
             if current <= 0:
                 self._inflight.pop(token_id, None)
             else:
@@ -541,7 +517,7 @@ class TokenService:
                 remaining = None
             else:
                 limit = int(bucket["limit"])
-                remaining = max(0, limit - int(bucket["used"]) - int(bucket["inflight"]))
+                remaining = max(0.0, limit - float(bucket["used"]) - float(bucket["inflight"]))
             businesses.append(
                 {
                     "business": name,
@@ -562,12 +538,12 @@ class TokenService:
 
     def _present_row(self, row: dict[str, Any], used_amount: float, reset: str) -> dict[str, Any]:
         with self._lock:
-            inflight = int(self._inflight.get(row["id"], 0))
+            inflight = float(self._inflight.get(row["id"], 0.0))
             active = int(self._streams.get(row["id"], 0))
-        used = int(used_amount)
+        used = float(used_amount)
         limit = row["monthly_limit"]
         unlimited = limit is None
-        remaining = None if unlimited else max(0, int(limit) - used - inflight)
+        remaining = None if unlimited else max(0.0, float(limit) - used - inflight)
         return {
             "id": row["id"],
             "name": row["name"],
@@ -587,31 +563,46 @@ class TokenService:
             "last_used_at": row["last_used_at"],
         }
 
-    def _account_snapshot(self, row: dict[str, Any]) -> tuple[int, int | None, str, str]:
+    def _account_snapshot(self, row: dict[str, Any]) -> tuple[float, float | None, str, str]:
         month = quota_mod.current_billing_month()
-        used = int(self.store.token_used(row["id"], month))
+        used = float(self.store.token_used(row["id"], month))
         with self._lock:
-            inflight = int(self._inflight.get(row["id"], 0))
+            inflight = float(self._inflight.get(row["id"], 0.0))
         reset = quota_mod.next_reset_date()
         limit = row["monthly_limit"]
         if limit is None:
             return used, None, "不限", reset
-        remaining = max(0, int(limit) - used - inflight)
-        return used, remaining, f"{remaining} 点", reset
+        remaining = max(0.0, float(limit) - used - inflight)
+        return used, remaining, f"{remaining:g} 点", reset
 
-    def _reserve(self, row: dict[str, Any]) -> None:
+    def _estimate_points(self, capability: str) -> float:
+        """调用前按计价规则估算本次要花多少点，用于令牌额度的硬准入。
+
+        short 的点数固定；stream/file 的真实时长直到会话结束才知道，用配置的
+        保守估算时长换算。这样高倍率计价或并发长流也不会突破 monthly_limit。
+        """
+        billing = self._billing()
+        if capability == "short":
+            return max(0.0, float(billing.short_per_call))
+        if capability in ("stream", "file"):
+            seconds = float(self._reserve_seconds())
+            return billing.points_for(capability, seconds=seconds)
+        return 0.0
+
+    def _reserve(self, row: dict[str, Any], need: float) -> None:
         limit = row["monthly_limit"]
         with self._lock:
-            used = int(self.store.token_used(row["id"], quota_mod.current_billing_month()))
-            inflight = int(self._inflight.get(row["id"], 0))
-            if limit is not None and used + inflight >= int(limit):
+            used = float(self.store.token_used(row["id"], quota_mod.current_billing_month()))
+            inflight = float(self._inflight.get(row["id"], 0.0))
+            if limit is not None and used + inflight + need > float(limit):
                 reset = quota_mod.next_reset_date()
-                remaining = max(0, int(limit) - used - inflight)
+                remaining = max(0.0, float(limit) - used - inflight)
                 raise QuotaExceeded(
-                    f"令牌月度额度已用尽：已用 {used:g} 点，上限 {int(limit)} 点，剩余 {remaining} 点，"
+                    f"令牌月度额度已用尽：已用 {used:g} 点，上限 {float(limit):g} 点，"
+                    f"本次预计需 {need:g} 点，剩余 {remaining:g} 点，"
                     f"重置日 {reset}。此限制在令牌上，不会切换厂商账号。"
                 )
-            self._inflight[row["id"]] = inflight + 1
+            self._inflight[row["id"]] = inflight + need
 
     def _acquire_stream(self, row: dict[str, Any]) -> None:
         limit = int(row["max_concurrent_stream"])
@@ -625,17 +616,17 @@ class TokenService:
                 )
             self._streams[row["id"]] = active + 1
 
-    def _account_snapshot_locked(self, row: dict[str, Any]) -> tuple[int, int | None, str, str]:
+    def _account_snapshot_locked(self, row: dict[str, Any]) -> tuple[float, float | None, str, str]:
         """调用方已持有 self._lock。"""
         month = quota_mod.current_billing_month()
-        used = int(self.store.token_used(row["id"], month))
-        inflight = int(self._inflight.get(row["id"], 0))
+        used = float(self.store.token_used(row["id"], month))
+        inflight = float(self._inflight.get(row["id"], 0.0))
         reset = quota_mod.next_reset_date()
         limit = row["monthly_limit"]
         if limit is None:
             return used, None, "不限", reset
-        remaining = max(0, int(limit) - used - inflight)
-        return used, remaining, f"{remaining} 点", reset
+        remaining = max(0.0, float(limit) - used - inflight)
+        return used, remaining, f"{remaining:g} 点", reset
 
 
 def legacy_key_matches(store: Store, raw: str | None) -> bool:

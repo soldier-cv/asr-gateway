@@ -7,7 +7,7 @@
     GET  /health              健康检查（不鉴权）
     GET  /favicon.ico         标签图标（不鉴权）
     GET  /favicon.svg         标签图标（不鉴权）
-    /admin/api/tokens         管理面，只认 Authorization: Bearer <ADMIN_TOKEN>
+    /admin/api/tokens         管理面：仅登录会话 Cookie（无静态管理令牌）
     GET / 与 GET /web         单文件控制台
 
 数据面与管理面从鉴权到路由分开。agent 令牌访问 /admin/api 一律 403。
@@ -33,7 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .engine import Engine, get_engine, set_engine
 from .errors import BadRequest, ErrorCode, Forbidden, GatewayError, NotFound, Unauthorized
-from .tokens import parse_bearer, parse_create, parse_patch, secret_equal
+from .tokens import parse_bearer, parse_create, parse_patch
 from .admin_auth import SESSION_COOKIE
 
 logger = logging.getLogger(__name__)
@@ -272,21 +272,22 @@ def create_app(
         authorization: str | None,
         x_api_key: str | None,
         session_token: str | None,
-    ) -> bool:
-        """管理面判定：会话 Cookie 优先；否则兼容静态管理令牌。数据面凭证一律拒绝。"""
+    ) -> str | None:
+        """管理面判定：只认服务端会话 Cookie。数据面凭证一律拒绝。
+
+        返回会话用户名供审计日志归责；未认证返回 None。静态管理令牌已彻底移除，
+        不存在任何可绕开登录的管理凭证。
+        """
         # 数据面凭证出现在管理请求里 = 明确越权，403
         if engine.is_agent_credential(x_api_key):
             raise Forbidden("agent 令牌不能访问管理接口")
-        # 1) 服务端会话（用户名+口令登录后下发）
-        if session_token and engine.admins.validate_session(session_token):
-            return True
         bearer = parse_bearer(authorization)
         if engine.is_agent_credential(bearer):
             raise Forbidden("agent 令牌不能访问管理接口")
-        # 2) 兼容：静态管理令牌（引导/CI 用）
-        if bearer and secret_equal(bearer, engine.admin_token):
-            return True
-        return False
+        session = engine.admins.validate_session(session_token) if session_token else None
+        if session:
+            return session["username"]
+        return None
 
     async def require_admin(
         request: Request,
@@ -296,9 +297,12 @@ def create_app(
     ) -> Engine:
         """管理面：会话 Cookie 或兼容管理令牌；数据面凭证一律 403，未认证 401。"""
         engine = _engine(request)
-        if await _admin_authenticated(engine, request, authorization, x_api_key, session_token):
-            return engine
-        raise Unauthorized("缺少或无效的管理令牌（请求头 Authorization: Bearer）")
+        actor = await _admin_authenticated(engine, request, authorization, x_api_key, session_token)
+        if actor is None:
+            raise Unauthorized("缺少或无效的管理令牌（请求头 Authorization: Bearer）")
+        # 审计日志据此记录真实操作者；缺省仍由 _audit 回退到 system。
+        request.state.admin_username = actor
+        return engine
 
     # ------------------------------------------------------------------ #
     # 错误处理
@@ -342,18 +346,9 @@ def create_app(
     ) -> dict[str, Any]:
         engine = _engine(request)
         bearer = parse_bearer(authorization)
-        # 1) 管理面：会话 Cookie 或静态管理令牌（无 X-API-Key 时）
-        if not x_api_key:
-            is_admin_session = bool(session_token and engine.admins.validate_session(session_token))
-            is_admin_token = bool(
-                bearer
-                and secret_equal(bearer, engine.admin_token)
-                and not engine.is_agent_credential(bearer)
-            )
-            if is_admin_session or is_admin_token:
-                return _usage_payload(engine)
-            # 带了 Authorization 但不是管理令牌：按数据面 Bearer Key 处理，
-            # 由下面的 authorize_call 决定 200（有效令牌）还是 401（无效）。
+        # 1) 管理面：仅会话 Cookie（无 X-API-Key 时）
+        if not x_api_key and session_token and engine.admins.validate_session(session_token):
+            return _usage_payload(engine)
         # 2) 数据面：X-API-Key 或 Bearer 当作调用方令牌，只看自己的明细
         raw_key = x_api_key or bearer
         permit = engine.authorize_call(raw_key, None)
@@ -484,6 +479,7 @@ def create_app(
         session = engine.admins.setup(
             username=str(body.get("username", "")),
             password=str(body.get("password", "")),
+            setup_token=body.get("setup_token"),
         )
         request.state.admin_username = session["username"]
         _audit(request, engine, "admin.setup", target=session["username"], actor=session["username"])
@@ -517,7 +513,12 @@ def create_app(
             raise BadRequest("请求体必须是 JSON 对象")
         username = str(body.get("username", "")).strip()
         password = str(body.get("password", ""))
-        session = engine.admins.authenticate(username, password)
+        ip = request.client.host if request.client else None
+        locked = engine.admins.login_lock_remaining(username, ip)
+        if locked > 0:
+            _audit(request, engine, "login", outcome="denied", target=username, actor=username or "anonymous")
+            raise Unauthorized(f"尝试次数过多，请 {int(locked // 60) + 1} 分钟后再试")
+        session = engine.admins.authenticate(username, password, ip=ip)
         if session is None:
             _audit(request, engine, "login", outcome="denied", target=username, actor=username or "anonymous")
             raise Unauthorized("用户名或口令错误")
@@ -568,10 +569,10 @@ def create_app(
     async def admin_change_password(
         request: Request,
         engine: Engine = Depends(require_admin),
-        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> dict[str, Any]:
-        session = engine.admins.validate_session(session_token)
-        username = session["username"] if session else ""
+        # require_admin 已把会话用户名写入 state；仅静态管理令牌时主体是 admin-token，
+        # 没有对应的管理员账号，change_password 会返回 False（401）。
+        username = getattr(request.state, "admin_username", "") or ""
         try:
             body = await request.json()
         except Exception as exc:  # noqa: BLE001

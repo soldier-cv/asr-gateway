@@ -191,6 +191,9 @@ class Settings:
     file_timeout_seconds: float = 300.0
     file_poll_interval_seconds: float = 2.0
     stream_idle_timeout_seconds: float = 20.0
+    # 实时流在调用前按此时长预占厂商额度。真实时长结束前无法预知，使用保守估算
+    # 让并发长流不会各自只占 1 秒却按几十分钟扣费；可按业务话务量调整。
+    stream_reserve_seconds: float = 60.0
     max_upload_mb: float = 100.0
     request_timeout_seconds: float = 60.0
     database_path: str = "data/asr_gateway.db"
@@ -322,6 +325,10 @@ def _parse_settings(raw: Any) -> Settings:
         ),
         stream_idle_timeout_seconds=_as_number(
             raw.get("stream_idle_timeout_seconds", 20.0), field_name="stream_idle_timeout_seconds"
+        ),
+        stream_reserve_seconds=max(
+            1.0,
+            _as_number(raw.get("stream_reserve_seconds", 60.0), field_name="stream_reserve_seconds"),
         ),
         max_upload_mb=_as_number(raw.get("max_upload_mb", 100.0), field_name="max_upload_mb"),
         request_timeout_seconds=_as_number(
@@ -551,6 +558,7 @@ class ConfigManager:
         pool = parse_config_data(data, source_path=self.path, env=self._env)
         settings_raw, providers_raw = pool_to_raw(pool)
         self.store.save_config(settings_raw, providers_raw)
+        self.store.set_config_source("file")
         self._config_version = self.store.config_version()
         return True
 
@@ -564,6 +572,7 @@ class ConfigManager:
             json.loads(json.dumps(DEFAULT_SETTINGS_RAW)),
             json.loads(json.dumps(DEFAULT_PROVIDERS_RAW)),
         )
+        self.store.set_config_source("file")
         self._config_version = self.store.config_version()
         return True
 
@@ -582,18 +591,22 @@ class ConfigManager:
         providers_raw: list[dict[str, Any]] | None = None
         source = str(self.path)
 
-        # 1) 文件 mtime 变化 → 以文件为准重新导入库（兼容既有热重载语义）
+        raw = self._raw_from_db()
+        db_source = self.store.config_source() if self.store is not None else "file"
+
+        # 1) 文件 mtime 变化 → 仅当库里还没有配置、或配置来源是 file 时重新导入。
+        #    页面保存的配置来源为 page：数据库是真相源，镜像自带的 providers.yaml
+        #    不得在进程重启后把页面改动覆盖掉（否则配置面板的修改重启即静默回滚）。
         current = self._stat_now()
         file_changed = current is not None and current != self._stat
-        if file_changed and self.path.is_file():
+        if self.store is not None and self.path.is_file() and file_changed and (raw is None or db_source != "page"):
             try:
                 if self._seed_db_from_file():
-                    self._stat = current
+                    raw = self._raw_from_db()
             except ConfigError:
                 raise  # 让 maybe_reload 捕获并保留旧配置
 
         # 2) 从库读取权威配置
-        raw = self._raw_from_db()
         if raw is not None and raw[0] is not None:
             settings_raw, providers_raw = raw
             self._config_version = self.store.config_version()
@@ -648,7 +661,11 @@ class ConfigManager:
             current = self._stat_now()
             db_version = self.store.config_version() if self.store is not None else self._config_version
             version_changed = db_version != self._config_version
-            file_changed = current is not None and current != self._stat
+            # page 来源的配置以数据库为准：镜像里的 providers.yaml 变化不应触发重载。
+            db_source = self.store.config_source() if self.store is not None else "file"
+            file_changed = (
+                db_source != "page" and current is not None and current != self._stat
+            )
             if not force and self._pool is not None and not version_changed and not file_changed:
                 return False
             try:
@@ -675,6 +692,7 @@ class ConfigManager:
             # 先校验（失败不落库）
             pool = self._parse_raw(settings_raw, providers_raw, source=str(self.path))
             self.store.save_config(settings_raw, providers_raw)
+            self.store.set_config_source("page")
             self._config_version = self.store.config_version()
             self._revision += 1
             result = PoolConfig(
@@ -706,6 +724,7 @@ def pool_to_raw(pool: PoolConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]
         "file_timeout_seconds": s.file_timeout_seconds,
         "file_poll_interval_seconds": s.file_poll_interval_seconds,
         "stream_idle_timeout_seconds": s.stream_idle_timeout_seconds,
+        "stream_reserve_seconds": s.stream_reserve_seconds,
         "max_upload_mb": s.max_upload_mb,
         "request_timeout_seconds": s.request_timeout_seconds,
         "database_path": s.database_path,

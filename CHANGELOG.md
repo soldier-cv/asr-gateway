@@ -4,6 +4,27 @@
 
 ## Unreleased
 
+## v0.3.0 - 2026-11-20
+
+### Changed
+- **BREAKING｜静态管理令牌彻底移除**：`ADMIN_TOKEN` 环境变量与 `secrets/admin_token` 文件不再被识别；管理面唯一凭证是登录会话 Cookie。迁移：删除部署环境变量中的 `ADMIN_TOKEN`，改用控制台管理员账号；CI/测试自建管理员并登录。
+- **BREAKING｜首启向导需要一次性设置令牌**：`/setup` 必须带 `ASR_SETUP_TOKEN` 或 `secrets/setup_token`（权限 600）中的令牌；该令牌在设置成功后自动清除，防止内网抢注管理员。已有管理员的部署不受影响。
+- **BREAKING｜MCP 工具需要数据面令牌**：`ASR_GATEWAY_MCP_API_KEY`（回退 `ASR_GATEWAY_API_KEY`）必须配置；MCP 调用现在校验 scope/启停与点数并计入 `token_usage`，与 HTTP 数据面同口径。
+- **BREAKING｜令牌点数额度成为硬约束**：预占改为按计价规则估算点数，高倍率/并发下不再超额；`stream`/`file` 的预占时长由 `settings.stream_reserve_seconds` 控制（默认 60 秒，配置面板可调）。
+
+### Fixed
+- **配置真相源**：页面保存的配置（来源标记为 `page`）不再被镜像内的 `providers.yaml` 在每次进程重启时覆盖；file 来源仍支持文件热重载。
+- **WS 额度泄漏**：实时流会话的任何异常（含非 `ProviderError` 的 WS 断连）都会归还厂商额度预占，不再需要重启进程恢复。
+- **审计归责**：`/admin/api/*` 操作记录真实管理员用户名，不再全部记为 `system`。
+- **远端对账**：`GetUsageByDate` 查询区间从「当天」改为「本月 1 日至今日」，与写入的月度校准口径一致，能补齐前几天漏记的用量。
+- **热重载资源**：配置变更时关闭被替换/移除的 provider 实例（HTTP/SDK 连接），避免反复改配置累积泄漏。
+- **Schema 纪律**：Alembic 迁移失败不再被静默吞掉后退回 `create_all`；script_location 改用绝对路径，任意工作目录启动都能找到迁移。
+- **控制台闭环**：会话 401 自动跳转登录；补上「修改口令」入口并接通 `must_change` 强制改密；修正窄屏溢出、二次确认状态残留与实现细节文案。
+- **会话凭证加固**：`admin_sessions` 只存 token 的 sha256 哈希；登录连续失败 5 次锁定 15 分钟（按 IP + 用户名）。沿用 HttpOnly + SameSite=Lax，内网 HTTP 不设 `secure`（设置后 HTTP 下无法登录）。
+
+### Added
+- `settings.stream_reserve_seconds`（实时流额度预占估算秒数，默认 60），配置面板可调。
+
 ## v0.2.0 - 2026-11-17
 
 ### Added

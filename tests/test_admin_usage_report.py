@@ -8,9 +8,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from support import FAKE_ENV, tenant_provider, write_config
-
-ADMIN = "pytest-admin-token"
+from support import FAKE_ENV, admin_cookies, configure_test_admin, tenant_provider, write_config
 
 
 def _providers() -> list[dict]:
@@ -24,7 +22,7 @@ def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("asr_gateway.engine.load_dotenv", lambda *a, **k: {})
     monkeypatch.setenv("ASR_GATEWAY_API_KEY", "")
     monkeypatch.setenv("ASR_GATEWAY_TOKEN_ENV", "test")
-    monkeypatch.setenv("ADMIN_TOKEN", ADMIN)
+    configure_test_admin(monkeypatch)
     for key, value in FAKE_ENV.items():
         monkeypatch.setenv(key, value)
     cfg = write_config(
@@ -40,14 +38,10 @@ def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
 
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {ADMIN}"}
-
-
 def _issue(client: TestClient, name: str, business: str) -> dict:
     resp = client.post(
         "/admin/api/tokens",
-        headers=admin_headers(),
+        cookies=admin_cookies(client),
         json={
             "name": name,
             "scopes": ["short", "stream"],
@@ -78,9 +72,9 @@ def test_admin_usage_calls_rejects_data_plane_and_anonymous(tmp_path, monkeypatc
         assert client.get("/admin/api/usage/calls").status_code == 401
         assert client.get("/admin/api/usage/calls", headers={"X-API-Key": raw}).status_code == 403
         assert client.get(
-            "/admin/api/usage/calls", headers={"X-API-Key": raw, "Authorization": f"Bearer {ADMIN}"}
+            "/admin/api/usage/calls", headers={"X-API-Key": raw, "Authorization": "Bearer not-a-data-key"}
         ).status_code == 403
-        assert client.get("/admin/api/usage/calls", headers=admin_headers()).status_code == 200
+        assert client.get("/admin/api/usage/calls", cookies=admin_cookies(client)).status_code == 200
 
 
 def test_admin_usage_calls_dimensions_range_and_token_filter(tmp_path, monkeypatch):
@@ -97,7 +91,7 @@ def test_admin_usage_calls_dimensions_range_and_token_filter(tmp_path, monkeypat
         _record(store, alpha["id"], "short", today - timedelta(days=60), 99.0)  # 区间外
 
         by_token = client.get(
-            "/admin/api/usage/calls", headers=admin_headers(), params={"days": 7, "dimension": "token"}
+            "/admin/api/usage/calls", cookies=admin_cookies(client), params={"days": 7, "dimension": "token"}
         ).json()
         assert by_token["days"] == 7
         assert len(by_token["series"]) == 7
@@ -107,13 +101,13 @@ def test_admin_usage_calls_dimensions_range_and_token_filter(tmp_path, monkeypat
         assert today.isoformat() in [point["date"] for point in by_token["series"]]
 
         by_business = client.get(
-            "/admin/api/usage/calls", headers=admin_headers(), params={"days": 7, "dimension": "business"}
+            "/admin/api/usage/calls", cookies=admin_cookies(client), params={"days": 7, "dimension": "business"}
         ).json()
         assert {item["label"] for item in by_business["breakdown"]} == {"业务甲", "业务乙"}
 
         one = client.get(
             "/admin/api/usage/calls",
-            headers=admin_headers(),
+            cookies=admin_cookies(client),
             params={"days": 7, "dimension": "token", "token_id": alpha["id"]},
         ).json()
         assert one["total"] == 3
@@ -124,10 +118,10 @@ def test_admin_usage_calls_validates_params(tmp_path, monkeypatch):
     app = make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         assert client.get(
-            "/admin/api/usage/calls", headers=admin_headers(), params={"days": 0}
+            "/admin/api/usage/calls", cookies=admin_cookies(client), params={"days": 0}
         ).status_code == 400
         assert client.get(
-            "/admin/api/usage/calls", headers=admin_headers(), params={"dimension": "provider"}
+            "/admin/api/usage/calls", cookies=admin_cookies(client), params={"dimension": "provider"}
         ).status_code == 400
 
 
@@ -139,9 +133,11 @@ def test_audit_since_filter(tmp_path, monkeypatch):
         engine.store.append_audit(actor="u", action="a", outcome="ok", created_at=now - 86400 * 10)
         engine.store.append_audit(actor="u", action="b", outcome="ok", created_at=now)
 
-        all_items = client.get("/admin/api/audit", headers=admin_headers()).json()["items"]
-        recent = client.get(
-            "/admin/api/audit", headers=admin_headers(), params={"since": now - 3600}
-        ).json()["items"]
+        cookies = admin_cookies(client)
+        # 登录本身会写一条 login 审计，这里只关心手工写入的 a/b 两条。
+        all_items = [i for i in client.get("/admin/api/audit", cookies=cookies).json()["items"]
+                     if i["action"] in ("a", "b")]
+        recent = [i for i in client.get("/admin/api/audit", cookies=cookies, params={"since": now - 3600})
+                  .json()["items"] if i["action"] in ("a", "b")]
         assert len(all_items) == 2
         assert [item["action"] for item in recent] == ["b"]

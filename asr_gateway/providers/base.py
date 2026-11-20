@@ -203,8 +203,18 @@ class ASRProvider(ABC):
             code=ErrorCode.CAPABILITY_NOT_SUPPORTED,
         )
 
+    def close_sync(self) -> None:
+        """同步释放适配器持有的连接资源（热重载替换实例时调用）。
+
+        默认空实现；持有 httpx/SDK 客户端的子类应覆盖。与 ``aclose`` 并存：
+        后者用于进程退出时的异步优雅关闭。
+        """
+        return None
+
     # -- 对账（可选能力）-----------------------------------------------------
-    async def fetch_remote_usage(self, biz: str, *, remote_biz: str, day: str) -> float | None:
+    async def fetch_remote_usage(
+        self, biz: str, *, remote_biz: str, start_date: str, end_date: str
+    ) -> float | None:
         """返回远端统计的用量（基准单位：count 或 second）；不支持/未实现返回 None。"""
         return None
 

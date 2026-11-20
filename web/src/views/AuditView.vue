@@ -91,7 +91,10 @@ async function purge() {
     emit('flash', `已清理 ${r.removed} 条过期日志`)
     armed.value = false
     await load()
-  } catch (err) { error.value = err.message }
+  } catch (err) {
+    armed.value = false
+    error.value = err.message
+  }
 }
 
 onMounted(load)

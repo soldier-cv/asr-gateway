@@ -15,7 +15,7 @@ from asr_gateway.app import create_app
 from asr_gateway.config import TokenBilling
 from asr_gateway.errors import ErrorCode
 from asr_gateway.quota import current_billing_month
-from support import FAKE_ENV, make_wav, write_config, tenant_provider
+from support import FAKE_ENV, admin_cookies, configure_test_admin, make_wav, write_config, tenant_provider
 
 
 def test_token_billing_points_for_rules():
@@ -39,7 +39,7 @@ def _make_app_with_billing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bill
     monkeypatch.setattr("asr_gateway.engine.load_dotenv", lambda *a, **k: {})
     monkeypatch.setenv("ASR_GATEWAY_API_KEY", "")
     monkeypatch.setenv("ASR_GATEWAY_TOKEN_ENV", "test")
-    monkeypatch.setenv("ADMIN_TOKEN", "billing-admin-token")
+    configure_test_admin(monkeypatch)
     for k, v in FAKE_ENV.items():
         monkeypatch.setenv(k, v)
     quota = {
@@ -73,7 +73,7 @@ def test_custom_short_rate_deducts_points_not_calls(tmp_path, monkeypatch):
     with TestClient(app) as client:
         created = client.post(
             "/admin/api/tokens",
-            headers={"Authorization": "Bearer billing-admin-token"},
+            cookies=admin_cookies(client),
             json={"name": "box", "business": "b", "scopes": ["short"], "monthly_limit": 10,
                   "max_concurrent_stream": 1},
         ).json()
@@ -90,11 +90,10 @@ def test_custom_short_rate_deducts_points_not_calls(tmp_path, monkeypatch):
 
 
 def test_points_limit_enforced_by_billing_rate(tmp_path, monkeypatch):
-    """额度 3 点、short 每次 2 点：第一次过（余 1），第二次因不够 2 点... 
-    
-    注意预占仍按「一次」占位，真实扣点在 commit；这里验证的是 second 调用在
-    已用 2 点后，剩余 1 点仍允许一次预占（预占按次数不按点数），但连续两次后
-    已用 4 点 > 3 点，第三次预占时 used(4) >= limit(3) 被拒。
+    """额度 3 点、short 每次 2 点：预占按估算点数执行，点数额度是硬约束。
+
+    第一次扣 2 点后余 1 点，不足下一次的 2 点预占，第二次调用必须在打到厂商之前
+    就被拒绝（QUOTA_EXCEEDED / 429），累计用量不得超过 3 点。
     """
     app = _make_app_with_billing(
         tmp_path, monkeypatch,
@@ -103,7 +102,7 @@ def test_points_limit_enforced_by_billing_rate(tmp_path, monkeypatch):
     with TestClient(app) as client:
         created = client.post(
             "/admin/api/tokens",
-            headers={"Authorization": "Bearer billing-admin-token"},
+            cookies=admin_cookies(client),
             json={"name": "box", "business": "b", "scopes": ["short"], "monthly_limit": 3,
                   "max_concurrent_stream": 1},
         ).json()
@@ -114,20 +113,17 @@ def test_points_limit_enforced_by_billing_rate(tmp_path, monkeypatch):
             headers={"X-API-Key": raw},
         )
         assert first.status_code == 200, first.text
+        store = client.app.state.engine.store
+        assert store.token_used(created["id"], current_billing_month()) == pytest.approx(2.0)
+
         second = client.post(
             "/v1/asr/transcribe",
             files={"file": ("a.wav", make_wav(0.2), "audio/wav")},
             headers={"X-API-Key": raw},
         )
-        assert second.status_code == 200, second.text
-        store = client.app.state.engine.store
-        used = store.token_used(created["id"], current_billing_month())
-        assert used == pytest.approx(4.0)
-        third = client.post(
-            "/v1/asr/transcribe",
-            files={"file": ("a.wav", make_wav(0.2), "audio/wav")},
-            headers={"X-API-Key": raw},
-        )
-        body = third.json()
+        body = second.json()
+        assert second.status_code == 429, second.text
         assert body["error"]["code"] == str(ErrorCode.QUOTA_EXCEEDED)
         assert "点" in body["error"]["message"]
+        # 被拒的调用不能产生任何用量，累计仍为 2 点。
+        assert store.token_used(created["id"], current_billing_month()) == pytest.approx(2.0)

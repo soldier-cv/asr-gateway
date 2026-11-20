@@ -18,7 +18,7 @@ from .quota import QuotaManager
 from .reconcile import Reconciler
 from .router import Router
 from .service import ASRService
-from .tokens import Permit, TokenService, resolve_admin_token
+from .tokens import Permit, TokenService
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +49,23 @@ class Engine:
         self.tokens = TokenService(
             self.store,
             billing=lambda: self.config.snapshot().settings.token_billing,
+            reserve_seconds=lambda: self.config.snapshot().settings.stream_reserve_seconds,
         )
         # 管理面：用户名+口令 + 会话（与数据面令牌完全独立）
         from .admin_auth import AdminService
 
-        self.admins = AdminService(self.store)
+        # admin_token_path 仅为兼容旧签名保留：静态令牌已移除，这里只用它定位
+        # secrets 目录（首启设置令牌与初始口令文件都放这里）。
+        secrets_dir = Path(admin_token_path or Path("secrets") / "admin_token").parent
+        self.admins = AdminService(
+            self.store,
+            initial_password_path=secrets_dir / "admin_initial_password",
+            setup_token_path=secrets_dir / "setup_token",
+        )
         self.admins.bootstrap_if_empty()
-        # ADMIN_TOKEN 保留为兼容/引导凭证：仅在没有配置时使用文件生成。
-        self.admin_token = resolve_admin_token(admin_token_path or Path("secrets") / "admin_token")
+        # 首启时立即生成设置令牌并落盘，运维可在启动后直接读取填入向导，
+        # 不必先发起一次 /setup 请求才创建。
+        self.admins.ensure_setup_token()
         self.quota = QuotaManager(self.store, self.config)
         self.registry = ProviderRegistry()
         self.registry.sync(list(pool.providers), pool.settings)  # 构造适配器（密钥缺失已在校验阶段拦截）

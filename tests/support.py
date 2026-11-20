@@ -45,6 +45,37 @@ FAKE_ENV: dict[str, str] = {
 }
 
 TEST_API_KEY = "asrk_test_only_key_for_pytest"
+TEST_ADMIN_USER = "testadmin"
+TEST_ADMIN_PASSWORD = "test-pass-123"
+
+
+def configure_test_admin(monkeypatch) -> None:
+    """让被测应用启动时就有一个测试管理员（管理面没有静态令牌后门）。
+
+    用例若已显式设置管理员（如首启/env bootstrap 用例）则不覆盖。
+    """
+    import os
+
+    if not os.environ.get("ADMIN_USERNAME"):
+        monkeypatch.setenv("ADMIN_USERNAME", TEST_ADMIN_USER)
+    if not os.environ.get("ADMIN_PASSWORD"):
+        monkeypatch.setenv("ADMIN_PASSWORD", TEST_ADMIN_PASSWORD)
+
+
+def admin_cookies(client) -> dict[str, str]:
+    """登录测试管理员并返回会话 Cookie，供请求显式传入 cookies=。
+
+    取完就清掉 client 自带的 Cookie：后续「匿名/数据面」断言才能保持无认证状态，
+    避免 TestClient 自动带上会话导致 401/403 断言假失败。
+    """
+    resp = client.post(
+        "/admin/api/login",
+        json={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASSWORD},
+    )
+    assert resp.status_code == 200, resp.text
+    cookies = dict(client.cookies)
+    client.cookies.clear()
+    return cookies
 
 
 # --------------------------------------------------------------------------- #
@@ -245,7 +276,9 @@ class FakeProvider(ASRProvider):
         self.behavior.stream_calls += 1
         return FakeStreamSession(self.name, self.behavior, config)
 
-    async def fetch_remote_usage(self, biz: str, *, remote_biz: str, day: str) -> float | None:
+    async def fetch_remote_usage(
+        self, biz: str, *, remote_biz: str, start_date: str, end_date: str
+    ) -> float | None:
         if biz not in self.behavior.remote_usage:
             return None
         return self.behavior.remote_usage[biz]

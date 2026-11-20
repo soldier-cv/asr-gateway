@@ -49,7 +49,8 @@ class ProviderRegistry:
         self._instances[spec.name] = provider
         self._specs[spec.name] = spec
         if old is not None:
-            logger.info("账号 %s 配置变更，适配器已重建", spec.name)
+            old.close_sync()  # 释放旧实例的 HTTP/SDK 连接，避免热重载累积泄漏
+            logger.info("账号 %s 配置变更，适配器已重建并关闭旧实例", spec.name)
         return provider
 
     def sync(self, specs: list[ProviderSpec], settings: Settings) -> dict[str, ASRProvider]:
@@ -58,7 +59,9 @@ class ProviderRegistry:
         for name in list(self._instances):
             if name not in wanted:
                 logger.info("账号 %s 已从配置移除，关闭适配器", name)
-                self._instances.pop(name, None)
+                removed = self._instances.pop(name, None)
+                if removed is not None:
+                    removed.close_sync()
                 self._specs.pop(name, None)
         return {spec.name: self.get(spec, settings) for spec in specs}
 

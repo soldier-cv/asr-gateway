@@ -2,10 +2,14 @@
 
 入口：``python -m asr_gateway.mcp``
 
-提供 3 个工具（与 HTTP API 共用同一 Engine，额度护栏行为完全一致）：
+提供 3 个工具（与 HTTP API 共用同一 Engine，鉴权与额度护栏行为完全一致）：
     * asr_transcribe(path, language?)       —— 本地音频文件走短音频通道（≤60s）
     * asr_transcribe_file(path|url, ...)    —— 长音频走录音文件识别通道
     * asr_get_usage()                       —— 各账号各业务额度使用情况
+
+stdio 是本机进程入口，凭证从环境变量读取（ASR_GATEWAY_MCP_API_KEY，缺省回退
+ASR_GATEWAY_API_KEY）。每次工具调用都走 engine.authorize_call()：校验令牌启用、
+scope 与点数额度，并把真实用量计入 token_usage，和 HTTP 数据面完全同口径。
 
 兼容性：mcp 1.x 的类名是 ``FastMCP``，2.x 改名为 ``MCPServer``（仍是官方推荐写法），
 这里做双栈适配，避免因 SDK 大版本差异导致接入失败。
@@ -14,11 +18,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from .engine import get_engine
-from .errors import GatewayError
+from .errors import GatewayError, Unauthorized
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,27 @@ def _error_payload(exc: GatewayError) -> dict[str, Any]:
     return {"ok": False, "error": exc.to_dict()["error"]}
 
 
+def _authorize(engine: Any, capability: str | None) -> Any:
+    """MCP 数据面鉴权：与 HTTP 的 require_capability 走同一条令牌校验链。"""
+    raw = (
+        os.environ.get("ASR_GATEWAY_MCP_API_KEY", "").strip()
+        or os.environ.get("ASR_GATEWAY_API_KEY", "").strip()
+        or None
+    )
+    if not raw:
+        raise Unauthorized(
+            "MCP 未配置调用凭证：请设置 ASR_GATEWAY_MCP_API_KEY（或 ASR_GATEWAY_API_KEY）"
+        )
+    return engine.authorize_call(raw, capability)
+
+
+def _release(permit: Any | None) -> None:
+    if permit is None:
+        return
+    permit.release()
+    permit.release_stream()
+
+
 @mcp.tool()
 async def asr_transcribe(path: str, language: str | None = None) -> dict[str, Any]:
     """识别本地短音频文件（≤60 秒），返回文本与所用账号。
@@ -57,13 +83,18 @@ async def asr_transcribe(path: str, language: str | None = None) -> dict[str, An
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"文件不存在：{file_path}"}}
     data = file_path.read_bytes()
     engine = get_engine()
+    permit = None
     try:
+        permit = _authorize(engine, "short")
         result = await engine.service.transcribe_short(
             data=data, filename=file_path.name, language=language
         )
+        permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
+        return {"ok": True, **result}
     except GatewayError as exc:
         return _error_payload(exc)
-    return {"ok": True, **result}
+    finally:
+        _release(permit)
 
 
 @mcp.tool()
@@ -88,18 +119,31 @@ async def asr_transcribe_file(
     if not data and not url:
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "必须提供 path 或 url"}}
     engine = get_engine()
+    permit = None
     try:
+        permit = _authorize(engine, "file")
         result = await engine.service.transcribe_file(data=data, url=url, filename=filename, language=language)
+        permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
+        return {"ok": True, **result}
     except GatewayError as exc:
         return _error_payload(exc)
-    return {"ok": True, **result}
+    finally:
+        _release(permit)
 
 
 @mcp.tool()
 async def asr_get_usage() -> dict[str, Any]:
     """查看账号池里每个账号每个业务的免费额度已用/剩余/重置日期。"""
     engine = get_engine()
-    return {"ok": True, **engine.service.usage_report()}
+    permit = None
+    try:
+        # 只读能力：校验令牌有效/启用即可，不扣点、不计流水。
+        permit = _authorize(engine, None)
+        return {"ok": True, **engine.service.usage_report()}
+    except GatewayError as exc:
+        return _error_payload(exc)
+    finally:
+        _release(permit)
 
 
 def main() -> None:

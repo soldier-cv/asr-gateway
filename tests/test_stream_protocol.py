@@ -174,6 +174,19 @@ def test_stream_failover_to_next_account_on_connect_error(tmp_path):
     assert ws.sent[-1]["type"] == "final"
 
 
+def test_stream_non_provider_error_releases_quota_reservation(tmp_path):
+    """非 ProviderError（如 WS 断连）不能让厂商额度预占永久泄漏（M2）。"""
+    engine = build_engine(
+        tmp_path,
+        providers=[tenant_provider("tencent-acc1", capabilities=STREAM_ONLY, quota=QUOTA)],
+    )
+    behavior("tencent-acc1", stream_start_error=RuntimeError("连接被重置"))
+    ws = FakeWebSocket([_frame_text({"type": "start"})])
+    run(engine.service.stream(ws))
+    assert ws.sent[-1]["type"] == "error"
+    assert engine.quota._inflight == {}, engine.quota._inflight
+
+
 def test_stream_all_accounts_unavailable(tmp_path):
     from asr_gateway.errors import ProviderError
 

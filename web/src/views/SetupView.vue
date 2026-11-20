@@ -15,6 +15,9 @@
         <input id="su-pass" v-model="password" type="password" autocomplete="new-password" required minlength="8" placeholder="至少 8 个字符">
         <label for="su-pass2" style="margin-top:10px">确认口令</label>
         <input id="su-pass2" v-model="confirm" type="password" autocomplete="new-password" required minlength="8" placeholder="再输入一次">
+        <label for="su-token" style="margin-top:10px">设置令牌</label>
+        <input id="su-token" v-model="setupToken" type="text" autocomplete="off" required placeholder="一次性设置令牌">
+        <p class="note" style="margin-top:6px">令牌来自部署环境的 ASR_SETUP_TOKEN，或部署目录下 secrets/setup_token 文件。</p>
         <div class="actions">
           <button class="primary" type="submit" :disabled="busy">创建管理员并进入控制台</button>
         </div>
@@ -27,11 +30,12 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { post } from '../api'
-import { refreshAuth } from '../auth'
+import { auth, refreshAuth } from '../auth'
 
 const username = ref('')
 const password = ref('')
 const confirm = ref('')
+const setupToken = ref('')
 const error = ref('')
 const busy = ref(false)
 const router = useRouter()
@@ -43,8 +47,9 @@ async function submit() {
   if (password.value !== confirm.value) { error.value = '两次口令不一致'; return }
   busy.value = true
   try {
-    await post('/setup', { username: username.value.trim(), password: password.value })
+    await post('/setup', { username: username.value.trim(), password: password.value, setup_token: setupToken.value.trim() })
     await refreshAuth()
+    auth.mustChange = false  // 自建管理员口令，后端 must_change 为 false
     router.push('/dashboard')
   } catch (err) {
     error.value = err.message

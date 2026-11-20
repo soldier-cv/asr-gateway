@@ -19,6 +19,7 @@
         <div><label>短音频上限（秒）</label><input v-model.number="settings.short_max_seconds" type="number" min="1" step="1"></div>
         <div><label>长音频超时（秒）</label><input v-model.number="settings.file_timeout_seconds" type="number" min="1" step="1"></div>
         <div><label>实时空闲超时（秒）</label><input v-model.number="settings.stream_idle_timeout_seconds" type="number" min="1" step="1"></div>
+        <div><label>实时流预占（秒）</label><input v-model.number="settings.stream_reserve_seconds" type="number" min="1" step="1"></div>
         <div><label>厂商调用超时（秒）</label><input v-model.number="settings.request_timeout_seconds" type="number" min="1" step="1"></div>
         <div><label>上传上限（MB）</label><input v-model.number="settings.max_upload_mb" type="number" min="1" step="1"></div>
         <div><label>对账间隔（小时）</label><input v-model.number="reconcileHours" type="number" min="1" step="1"></div>
@@ -57,6 +58,7 @@ async function load() {
   try {
     const cfg = await get('/admin/api/config')
     Object.assign(settings, cfg.settings || {})
+    if (settings.stream_reserve_seconds == null) settings.stream_reserve_seconds = 60
     const rec = (cfg.settings || {}).reconcile || {}
     reconcileEnabled.value = rec.enabled ? 'true' : 'false'
     reconcileHours.value = rec.interval_hours || 24

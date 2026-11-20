@@ -193,48 +193,65 @@ class ASRService:
         reasons: list[str] = []
         for spec, _rem in eligible:
             provider = self.router.registry.get(spec, pool.settings)
-            session = provider.open_stream(config)
-            reservation = await self.quota.reserve(spec, "stream", estimate_base=1.0)
+            try:
+                session = provider.open_stream(config)
+            except Exception as exc:  # noqa: BLE001 - 建会话失败也计入尝试，继续下一家
+                reasons.append(f"{spec.name}: 打开会话失败：{type(exc).__name__}: {exc}")
+                logger.exception("实时识别账号 %s 打开会话失败", spec.name)
+                continue
+            # 按配置的保守估算预占时长：真实时长要到会话结束才知道，固定 1 秒会让
+            # 并发长流几乎不受厂商月度额度约束（详见 config.Settings.stream_reserve_seconds）。
+            reservation = await self.quota.reserve(
+                spec, "stream", estimate_base=settings.stream_reserve_seconds
+            )
             if reservation is None:
                 reasons.append(f"{spec.name}: 额度预占失败")
+                await self._safe_session_close(session)
                 continue
             try:
-                await session.start()
-            except ProviderError as exc:
-                await self.quota.release(reservation)
-                reasons.append(f"{spec.name}: {exc.message}")
-                logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
-                await session.close()
-                continue
-            # 连接已建立：告知客户端由谁提供服务。令牌点数在会话结束后按真实时长入账。
-            await self._safe_send(
-                websocket, {"type": "ready", "provider": spec.name, "provider_type": spec.type}
-            )
-            try:
-                text = await self._pump(websocket, session, settings)
-            except ProviderError as exc:
-                await session.close()
-                await self.quota.release(reservation)
-                await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+                try:
+                    await session.start()
+                except ProviderError as exc:
+                    reasons.append(f"{spec.name}: {exc.message}")
+                    logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
+                    continue
+                # 连接已建立：告知客户端由谁提供服务。令牌点数在会话结束后按真实时长入账。
+                await self._safe_send(
+                    websocket, {"type": "ready", "provider": spec.name, "provider_type": spec.type}
+                )
+                try:
+                    text = await self._pump(websocket, session, settings)
+                except ProviderError as exc:
+                    await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+                    await self._safe_close(websocket)
+                    return
+                seconds = max(0.0, float(getattr(session, "audio_seconds", 0.0)))
+                if permit is not None:
+                    permit.commit(seconds=seconds)
+                await self.quota.commit(reservation, actual_base=seconds, duration_seconds=seconds)
+                await self._safe_send(
+                    websocket,
+                    {
+                        "type": "final",
+                        "text": text,
+                        "provider": spec.name,
+                        "duration_seconds": round(seconds, 3),
+                    },
+                )
+                await self._safe_close(websocket)
+                return
+            except Exception as exc:  # noqa: BLE001 - 非 ProviderError（如 WS 断连）也不能泄漏预占
+                reasons.append(f"{spec.name}: {type(exc).__name__}: {exc}")
+                logger.exception("实时识别账号 %s 会话异常", spec.name)
+                err = ProviderUnavailable(f"实时识别账号 {spec.name} 会话异常：{exc}")
+                await self._safe_send(websocket, {"type": "error", "error": err.to_dict()["error"]})
                 await self._safe_close(websocket)
                 return
             finally:
-                await session.close()
-            seconds = max(0.0, float(getattr(session, "audio_seconds", 0.0)))
-            if permit is not None:
-                permit.commit(seconds=seconds)
-            await self.quota.commit(reservation, actual_base=seconds, duration_seconds=seconds)
-            await self._safe_send(
-                websocket,
-                {
-                    "type": "final",
-                    "text": text,
-                    "provider": spec.name,
-                    "duration_seconds": round(seconds, 3),
-                },
-            )
-            await self._safe_close(websocket)
-            return
+                await self._safe_session_close(session)
+                # commit 之后 release 是空操作；失败/异常路径一律归还预占，
+                # 避免该账号的 stream 额度被永久占死直到进程重启。
+                await self.quota.release(reservation)
 
         error = ProviderUnavailable(
             "实时识别：账号池内所有账号连接失败：\n" + "\n".join(f"- {r}" for r in reasons),
@@ -376,6 +393,14 @@ class ASRService:
     async def _safe_close(websocket: WebSocket) -> None:
         try:
             await websocket.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    async def _safe_session_close(session: Any) -> None:
+        """关闭厂商会话。异常不能影响额度预占的归还（在 finally 里调用）。"""
+        try:
+            await session.close()
         except Exception:  # noqa: BLE001
             pass
 

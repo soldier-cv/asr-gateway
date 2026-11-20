@@ -30,7 +30,7 @@
               <button type="button" @click="toggle(p)">{{ p.enabled ? '停用' : '启用' }}</button>
               <button type="button" @click="openEdit(p)">编辑</button>
               <button type="button" :disabled="busy[p.name]" @click="probe(p)">测活</button>
-              <button type="button" class="danger" @click="remove(p, $event)">{{ armed[p.name] ? '确认删除' : '删除' }}</button>
+              <button type="button" class="danger" @click="remove(p)">{{ armed[p.name] ? '确认删除' : '删除' }}</button>
             </div>
           </td>
         </tr>
@@ -284,12 +284,19 @@ async function toggle(p) {
     emit('flash', `${p.name} 已${p.enabled ? '停用' : '启用'}`)
   } catch (err) { error.value = err.message }
 }
-async function remove(p, event) {
-  if (!armed[p.name]) { armed[p.name] = true; event.target.textContent = '确认删除'; return }
+function disarmAll() {
+  for (const key of Object.keys(armed)) delete armed[key]
+}
+async function remove(p) {
+  if (!armed[p.name]) { disarmAll(); armed[p.name] = true; return }  // 切换目标时复位其它按钮
   try {
     await saveAll(rows.value.filter((x) => x.name !== p.name))
     emit('flash', `${p.name} 已删除`)
-  } catch (err) { error.value = err.message }
+    disarmAll()
+  } catch (err) {
+    armed[p.name] = false
+    error.value = err.message
+  }
 }
 async function probe(p) {
   busy[p.name] = true
@@ -302,7 +309,7 @@ async function probe(p) {
 async function reload() {
   try {
     await get('/health')
-    emit('flash', '已重新加载（按 mtime/版本检测）')
+    emit('flash', '配置已重新加载')
     await load()
   } catch (err) { emit('flash', err.message) }
 }

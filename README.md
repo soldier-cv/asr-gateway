@@ -82,7 +82,9 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 | `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY` | 腾讯云账号 1 密钥（`secrets: env`）；真实识别必须有 | 必填 |
 | `TENCENT_APP_ID` | 实时流识别需要；只做短音频/录音文件识别可不填 | 按需 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 设了则启动即建管理员、跳过 `/setup` 向导；不设则由向导创建 | 按需 |
-| `ADMIN_TOKEN` | 兼容 CI/脚本的静态管理令牌；留空则首次启动生成 `secrets/admin_token` | 按需 |
+| ~~`ADMIN_TOKEN`~~ | **已移除**（原静态管理后门）。管理面只认登录会话；Tests/CI 自建管理员并登录 | 不再支持 |
+| `ASR_SETUP_TOKEN` | 首启向导的一次性设置令牌；不设则自动生成 `secrets/setup_token`（权限 600），需从该文件读取后填入向导 | 按需 |
+| `ASR_GATEWAY_MCP_API_KEY` | MCP 工具的数据面令牌；不设则回退 `ASR_GATEWAY_API_KEY`。MCP 调用与 HTTP 一样校验 scope 并计入点数 | 按使用 MCP |
 | `DATABASE_URL` | 默认 sqlite；切 PostgreSQL/MySQL 才需要（需装对应驱动） | 按需 |
 | `TENCENT_2_SECRET_ID` 等 | 第二个腾讯云账号（`secrets: env:TENCENT_2`） | 按需 |
 | `ASR_GATEWAY_TOKEN_ENV` | 新发令牌的环境段，live 或 test，默认 live | 按需 |
@@ -152,9 +154,11 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 ### 两套权限，完全分开
 
 - **数据面（对外 API）**：极简模式，地址 + 一个 API Key 即可调用。Key 放 `Authorization: Bearer <key>`（推荐，兼容 OpenAI SDK 习惯）或 `X-API-Key: <key>`，服务端只查 `tokens` 表，与管理员凭证毫无关系。令牌的 scopes / business / 月度额度决定它能做什么、烧多快。
-- **管理面（控制台与管理接口）**：用户名 + 口令登录，成功后服务端下发会话 Cookie（`asr_admin_session`，HttpOnly）。首次启动若库里没有管理员，且未配置 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，页面会重定向到 `/setup` 向导，由用户自己填用户名与口令（≥8 字符），提交后直接进入仪表盘。脚本化部署仍可用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 让启动时创建管理员，跳过向导。`/health` 的 `needs_setup`（只回布尔）供前端判断首启状态。所有 `/admin/api/*` 走会话鉴权；把数据面令牌当管理凭证会被 403 拒绝。
+- **管理面（控制台与管理接口）**：用户名 + 口令登录，成功后服务端下发会话 Cookie（`asr_admin_session`，HttpOnly）。首次启动若库里没有管理员，且未配置 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，页面会重定向到 `/setup` 向导，由用户自己填用户名与口令（≥8 字符）及一次性设置令牌，提交后直接进入仪表盘。设置令牌来自 `ASR_SETUP_TOKEN`，未配置时自动写入 `secrets/setup_token`（权限 600），需从部署目录读取；它防止内网可达者抢先注册管理员，并在成功后自动清除。脚本化部署仍可用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 让启动时创建管理员，跳过向导。`/health` 的 `needs_setup`（只回布尔）供前端判断首启状态。所有 `/admin/api/*` 走会话鉴权；把数据面令牌当管理凭证会被 403 拒绝。
 
-`ADMIN_TOKEN` 降级为兼容/引导用的静态管理令牌（CI、脚本），生产建议用登录方式。
+静态管理令牌 `ADMIN_TOKEN` 已**彻底移除**：它不能改密、不会过期，也无法归责到人。管理面只有一种凭证，即登录会话 Cookie。CI/测试若需调用管理接口，自建测试管理员并登录（见 `tests/support.py` 的 `configure_test_admin` / `admin_cookies`）。
+
+登录防护：同一来源与用户名连续输错 5 次口令后锁定 15 分钟；会话 token 在库中只存 sha256 哈希。会话 Cookie 使用 HttpOnly + SameSite=Lax；因内网为 HTTP 部署，未设置 `secure`（设置后浏览器在 HTTP 下不会发送 Cookie，会导致无法登录）。
 
 ### 日志与清理
 
@@ -305,9 +309,10 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 ## MCP
 
-stdio 入口，和 HTTP 共用同一个 `Engine`（同一份额度账、同一套路由）：
+stdio 入口，和 HTTP 共用同一个 `Engine`（同一份额度账、同一套路由）。工具调用和 HTTP 数据面完全同口径：校验令牌启用、scope 与点数额度，并把用量计入 `token_usage`：
 
 ```bash
+export ASR_GATEWAY_MCP_API_KEY='asr_live_...'   # 或不设，回退到 ASR_GATEWAY_API_KEY
 .venv/bin/python -m asr_gateway.mcp
 ```
 

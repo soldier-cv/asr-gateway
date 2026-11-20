@@ -155,9 +155,12 @@ class QuotaManager:
     async def commit(self, reservation: Reservation, *, actual_base: float, duration_seconds: float | None = None,
                      request_id: str | None = None) -> None:
         async with self._lock:
-            self._inflight[(reservation.provider, reservation.biz)] = max(
-                0.0, self._inflight.get((reservation.provider, reservation.biz), 0.0) - reservation.reserved_base
-            )
+            key = (reservation.provider, reservation.biz)
+            remaining = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
+            if remaining <= 0.0:
+                self._inflight.pop(key, None)
+            else:
+                self._inflight[key] = remaining
             reservation.committed = True
         amount = float(actual_base)
         if reservation.quota.unit == "count":
@@ -178,7 +181,11 @@ class QuotaManager:
                 return
             reservation.released = True
             key = (reservation.provider, reservation.biz)
-            self._inflight[key] = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
+            remaining = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
+            if remaining <= 0.0:
+                self._inflight.pop(key, None)
+            else:
+                self._inflight[key] = remaining
 
     # -- 对外报表 -----------------------------------------------------------
     def report(self, *, now: datetime | None = None) -> dict[str, Any]:

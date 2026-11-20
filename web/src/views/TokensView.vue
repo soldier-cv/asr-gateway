@@ -50,7 +50,7 @@
             <button type="button" class="ghost" @click="toggle(row)">
               {{ row.enabled ? '停用' : '启用' }}
             </button>
-            <button type="button" class="danger" @click="revoke(row, $event)">
+            <button type="button" class="danger" @click="revoke(row)">
               {{ armed[row.id] ? '确认吊销' : '吊销' }}
             </button>
           </div>
@@ -219,17 +219,24 @@ async function toggle(row) {
   } catch (err) { error.value = err.message }
 }
 
-async function revoke(row, event) {
+function disarmAll() {
+  for (const key of Object.keys(armed)) delete armed[key]
+}
+async function revoke(row) {
   if (!armed[row.id]) {
+    disarmAll()  // 切换目标时复位其它按钮
     armed[row.id] = true
-    event.target.textContent = '确认吊销'
     return
   }
   try {
     await del(`/admin/api/tokens/${row.id}`)
     emit('flash', '令牌已吊销')
+    disarmAll()
     await load()
-  } catch (err) { error.value = err.message }
+  } catch (err) {
+    armed[row.id] = false
+    error.value = err.message
+  }
 }
 
 async function copySecret() {

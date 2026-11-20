@@ -38,6 +38,9 @@ class Reconciler:
         pool = self.config.snapshot()
         settings = pool.settings
         day = day or date.today().isoformat()
+        # 校准值写入的是「本月」高水位，远端查询必须覆盖本月 1 日至今，
+        # 否则前几天漏记的用量永远补不回来（只查当天会让校准几乎总是被本地挡掉）。
+        start_date = date.fromisoformat(day).replace(day=1).isoformat()
         results: list[dict[str, Any]] = []
         for spec in pool.enabled_providers():
             for biz, remote_biz in settings.reconcile.biz_map.items():
@@ -45,7 +48,9 @@ class Reconciler:
                     continue
                 provider = self.registry.get(spec, pool.settings)
                 try:
-                    amount_base = await provider.fetch_remote_usage(biz, remote_biz=remote_biz, day=day)
+                    amount_base = await provider.fetch_remote_usage(
+                        biz, remote_biz=remote_biz, start_date=start_date, end_date=day
+                    )
                 except GatewayError as exc:
                     results.append(
                         {"provider": spec.name, "biz": biz, "error": exc.message, "code": str(exc.code)}
