@@ -54,14 +54,9 @@
         <h3>平台配置 · {{ form.type === 'tencent' ? '腾讯云' : '本地自建 ASR' }}</h3>
         <div class="platform-box" v-if="form.type === 'tencent'">
           <div class="grid-2">
-            <div>
-              <label>密钥来源</label>
-              <AppSelect v-model="form.secretSource" :options="secretSourceOptions" />
-            </div>
-            <div v-if="form.secretSource === 'file'">
-              <label>密钥文件路径</label>
-              <input v-model="form.secretFile" type="text" placeholder="secrets/tencent-acc1.env">
-            </div>
+            <div><label>SecretId</label><input v-model="form.secrets.SECRET_ID" type="text" placeholder="腾讯云 SecretId"></div>
+            <div><label>SecretKey</label><input v-model="form.secrets.SECRET_KEY" type="password" placeholder="腾讯云 SecretKey"></div>
+            <div><label>AppId</label><input v-model="form.secrets.APP_ID" type="text" placeholder="实时流识别需要"></div>
           </div>
           <div class="grid-2" style="margin-top:10px">
             <div><label>地域 Region</label><input v-model="form.options.region" type="text" placeholder="ap-guangzhou"></div>
@@ -118,11 +113,6 @@ const typeOptions = [
   { value: 'tencent', label: '腾讯云 Tencent' },
   { value: 'local', label: '本地自建 Local' },
 ]
-const secretSourceOptions = [
-  { value: 'env', label: '默认环境变量（TENCENT_*）' },
-  { value: 'env2', label: '第二组环境变量（TENCENT_2_*）' },
-  { value: 'file', label: '独立密钥文件' },
-]
 const durationUnitOptions = [
   { value: 'second', label: '秒' },
   { value: 'hour', label: '小时' },
@@ -149,17 +139,10 @@ function emptyForm() {
     name: '', type: 'tencent', enabled: true, priority: 10, weight: 1,
     caps: { short: false, file: false, stream: false },
     quota: emptyQuota(),
-    secretSource: 'env', secretFile: '',
+    secrets: { SECRET_ID: '', SECRET_KEY: '', APP_ID: '' },
     options: { region: 'ap-guangzhou', usage_duration_unit: 'second',
                engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh' },
   }
-}
-
-function secretsToSource(sec) {
-  if (!sec || sec === 'env') return { secretSource: 'env', secretFile: '' }
-  if (sec === 'env:TENCENT_2') return { secretSource: 'env2', secretFile: '' }
-  if (sec.startsWith('env:')) return { secretSource: 'env2', secretFile: '' }
-  return { secretSource: 'file', secretFile: sec }
 }
 
 function toForm(p) {
@@ -169,7 +152,13 @@ function toForm(p) {
   f.enabled = p.enabled !== false
   f.priority = p.priority ?? 10
   f.weight = p.weight ?? 1
-  Object.assign(f, secretsToSource(p.secrets))
+  if (p.secrets && typeof p.secrets === 'object') {
+    f.secrets = {
+      SECRET_ID: p.secrets.SECRET_ID || '',
+      SECRET_KEY: p.secrets.SECRET_KEY || '',
+      APP_ID: p.secrets.APP_ID || '',
+    }
+  }
   for (const c of caps) {
     f.caps[c] = (p.capabilities || []).includes(c)
     const q = (p.quota || {})[c]
@@ -206,14 +195,13 @@ function fromForm(base) {
       ? { unit: form.quota[c].unit, unlimited: true }
       : { unit: form.quota[c].unit, monthly: Number(form.quota[c].monthly) }
   }
-  let secrets = 'env'
-  if (form.type === 'tencent') {
-    if (form.secretSource === 'env2') secrets = 'env:TENCENT_2'
-    else if (form.secretSource === 'file') secrets = form.secretFile.trim()
-    else secrets = 'env'
-  } else {
-    secrets = null
-  }
+  const secrets = form.type === 'tencent'
+    ? {
+        SECRET_ID: form.secrets.SECRET_ID.trim(),
+        SECRET_KEY: form.secrets.SECRET_KEY.trim(),
+        APP_ID: form.secrets.APP_ID.trim(),
+      }
+    : null
   const options = form.type === 'tencent'
     ? { region: form.options.region.trim(), usage_duration_unit: form.options.usage_duration_unit,
         engine_short: form.options.engine_short.trim(), engine_file: form.options.engine_file.trim(),
@@ -262,8 +250,10 @@ async function commit() {
   dialogError.value = ''
   if (!form.name.trim()) { dialogError.value = '请填写名称'; return }
   if (!caps.some((c) => form.caps[c])) { dialogError.value = '至少选择一种能力'; return }
-  if (form.type === 'tencent' && form.secretSource === 'file' && !form.secretFile.trim()) {
-    dialogError.value = '请填写密钥文件路径'; return
+  if (form.type === 'tencent') {
+    if (!form.secrets.SECRET_ID.trim() || !form.secrets.SECRET_KEY.trim()) {
+      dialogError.value = '请填写 SecretId 与 SecretKey'; return
+    }
   }
   if (rows.value.some((p) => p.name === form.name.trim() && (!editing.value || p.name !== editing.value.name))) {
     dialogError.value = '该名称已存在'; return

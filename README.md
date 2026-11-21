@@ -60,7 +60,7 @@ python -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env，填入腾讯云密钥和网关 API Key
+# 编辑 .env，填入网关 API Key；腾讯云密钥在启动后到控制台「提供商」页填
 
 .venv/bin/uvicorn asr_gateway.app:app --host 0.0.0.0 --port 8720
 ```
@@ -74,26 +74,20 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 ## 环境变量
 
-真实密钥放 `.env` 或进程环境，不进 git。`.env.example` 只有占位符。`load_dotenv` 默认不覆盖已经存在的环境变量。
+配置真相源是**控制台页面**：云厂商密钥、供应商账号、额度与超时等都在页面设置并落库。env 只保留少数无法在页面配置的值，不进 git。`.env.example` 列出全部可用项。
 
 | 变量 | 作用 | 必要性 |
 | --- | --- | --- |
 | `ASR_GATEWAY_API_KEY` | 首启引导一枚全能力令牌（库内只存 sha256）。之后更推荐在控制台发放 | 必填 |
-| `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY` | 腾讯云账号 1 密钥（`secrets: env`）；真实识别必须有 | 必填 |
-| `TENCENT_APP_ID` | 实时流识别需要；只做短音频/录音文件识别可不填 | 按需 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 设了则启动即建管理员、跳过 `/setup` 向导；不设则由向导创建 | 按需 |
 | ~~`ADMIN_TOKEN`~~ | **已移除**（原静态管理后门）。管理面只认登录会话；Tests/CI 自建管理员并登录 | 不再支持 |
 | `ASR_SETUP_TOKEN` | 首启向导的一次性设置令牌；不设则自动生成 `secrets/setup_token`（权限 600），需从该文件读取后填入向导 | 按需 |
 | `ASR_GATEWAY_MCP_API_KEY` | MCP 工具的数据面令牌；不设则回退 `ASR_GATEWAY_API_KEY`。MCP 调用与 HTTP 一样校验 scope 并计入点数 | 按使用 MCP |
 | `DATABASE_URL` | 默认 sqlite；切 PostgreSQL/MySQL 才需要（需装对应驱动） | 按需 |
-| `TENCENT_2_SECRET_ID` 等 | 第二个腾讯云账号（`secrets: env:TENCENT_2`） | 按需 |
 | `ASR_GATEWAY_TOKEN_ENV` | 新发令牌的环境段，live 或 test，默认 live | 按需 |
 | `ASR_GATEWAY_CONFIG` | providers.yaml 种子路径，镜像已内置 `/app/providers.yaml`，通常不用设 | 按需 |
 
-多账号二选一：
-
-- 一账号一个文件：`secrets: secrets/tencent-acc2.env`（从 `secrets/*.env.example` 复制，`chmod 600`）。`secrets/` 下除 `*.example` 外全部被 git 忽略。
-- 环境变量后缀：`secrets: env:TENCENT_2`。
+云厂商密钥在控制台「提供商」页新增/编辑账号时直接填写 SecretId / SecretKey / AppId（内联存库，明文随配置落 DB，注意保护 `data/` 目录权限）。旧的 `secrets: env` / `env:TENCENT_2` / 文件路径引用方式仍兼容，但不再需要在 env 里填 `TENCENT_*`。
 
 网关自己的 Key：
 
@@ -175,7 +169,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 
 ## 配置与存储
 
-可变配置（供应商、额度、超时、额度策略、对账开关）已从 `providers.yaml` / env 迁到**数据库**，通过配置面板管理，保存后即时热生效。env 只保留不可变值：云厂商密钥、`DATABASE_URL`、引导 Key，以及可选的 `ADMIN_TOKEN` / `ADMIN_USERNAME` / `ADMIN_PASSWORD`。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
+可变配置（供应商账号、云厂商密钥、额度、超时、额度策略、对账开关）全部在**控制台页面**管理并落库，保存后即时热生效。env 只保留无法在页面配置的值（引导 Key、DATABASE_URL、首启设置项）。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
 
 存储层是 SQLAlchemy ORM，默认 sqlite（零运维）。设置 `DATABASE_URL` 即可切换到 PostgreSQL / MySQL（需装对应驱动，见 `requirements.txt`），业务代码不需要改动。管理接口：
 

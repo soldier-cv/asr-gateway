@@ -132,7 +132,7 @@ class ProviderSpec:
     quota: Mapping[str, QuotaSpec]
     secrets: Mapping[str, str]
     options: Mapping[str, Any]
-    secrets_spec: str | None = None
+    secrets_spec: Any | None = None
 
     def supports(self, biz: str) -> bool:
         return biz in self.capabilities
@@ -341,18 +341,19 @@ def _parse_settings(raw: Any) -> Settings:
     )
 
 
-def resolve_secrets(spec: str | None, *, base_dir: Path, env: Mapping[str, str]) -> dict[str, str]:
-    """解析账号的密钥引用。
+def resolve_secrets(spec: Any, *, base_dir: Path, env: Mapping[str, str]) -> dict[str, str]:
+    """解析账号的密钥来源。返回统一字段名：{"SECRET_ID", "SECRET_KEY", "APP_ID"}。
 
-    支持三种写法（写进 README）：
-      1. ``secrets: secrets/tencent-acc1.env``  —— 独立 env 文件（推荐：一账号一文件，权限 600）
-      2. ``secrets: env``                        —— 从进程环境读 ``TENCENT_SECRET_ID`` / ``TENCENT_SECRET_KEY``
-      3. ``secrets: env:TENCENT_2``              —— 从进程环境读 ``TENCENT_2_SECRET_ID`` / ``TENCENT_2_SECRET_KEY``
-                                                    （对应任务书的 ``TENCENT_SECRET_ID_2`` 多账号方案的另一种写法）
-    返回值统一成不带前缀的字段名：{"SECRET_ID": ..., "SECRET_KEY": ..., "APP_ID": ...}
+    支持四种写法：
+      0. 内联对象 ``{"SECRET_ID": ..., "SECRET_KEY": ..., "APP_ID": ...}`` —— 页面直填（推荐）
+      1. ``secrets: secrets/tencent-acc1.env``  —— 独立 env 文件（兼容旧配置）
+      2. ``secrets: env``                        —— 从进程环境读 ``TENCENT_*``
+      3. ``secrets: env:TENCENT_2``              —— 从进程环境读 ``TENCENT_2_*``
     """
     if not spec:
         return {}
+    if isinstance(spec, Mapping):
+        return {str(k).strip(): str(v).strip() for k, v in spec.items() if str(v).strip()}
     spec = str(spec).strip()
     if spec == "env":
         prefix = "TENCENT"
@@ -459,7 +460,7 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
         quota=quota,
         secrets=secrets,
         options=dict(options),
-        secrets_spec=str(secrets_spec) if secrets_spec else None,
+        secrets_spec=secrets_spec if secrets_spec else None,
     )
 
 

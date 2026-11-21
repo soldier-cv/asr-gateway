@@ -96,7 +96,7 @@ class TokenUsage(Base):
 
 
 class ProviderConfig(Base):
-    """供应商（账号池成员）配置。密钥值不入此表，只存 secrets 引用。"""
+    """供应商（账号池成员）配置。secrets_ref 存字符串引用，或页面内联填写的密钥 JSON。"""
 
     __tablename__ = "providers_config"
 
@@ -108,7 +108,7 @@ class ProviderConfig(Base):
     weight = Column(Float, nullable=False, default=1.0)
     capabilities = Column(Text, nullable=False)  # JSON 数组
     quota = Column(Text, nullable=False)  # JSON: {biz: {unit, monthly|unlimited}}
-    secrets_ref = Column(String(128), nullable=True)  # env / env:XXX / secrets/xxx.env
+    secrets_ref = Column(Text, nullable=True)  # 字符串引用（env / env:XXX / secrets/xxx.env）或内联 JSON 对象
     options = Column(Text, nullable=False)  # JSON 对象
 
 

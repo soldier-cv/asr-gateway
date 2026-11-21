@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -34,6 +34,30 @@ from .orm import (
     database_url_from_env,
     normalize_database_url,
 )
+
+
+def _encode_secrets_ref(value: Any) -> str | None:
+    """把 provider 的 secrets 序列化入库：dict → JSON 对象；其余保持字符串引用。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, Mapping):
+        return json.dumps(dict(value), ensure_ascii=False)
+    return str(value)
+
+
+def _decode_secrets_ref(value: str | None) -> Any:
+    """入库值还原：JSON 对象 → dict；其余（env / 路径）保持字符串。"""
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            decoded = json.loads(text)
+        except (ValueError, TypeError):
+            return value
+        if isinstance(decoded, dict):
+            return decoded
+    return value
 
 
 @dataclass(frozen=True)
@@ -494,7 +518,7 @@ class Store:
                     "weight": float(r.weight),
                     "capabilities": json.loads(r.capabilities),
                     "quota": json.loads(r.quota),
-                    "secrets": r.secrets_ref,
+                    "secrets": _decode_secrets_ref(r.secrets_ref),
                     "options": json.loads(r.options),
                 }
                 for r in rows
@@ -517,7 +541,7 @@ class Store:
                         weight=float(p.get("weight", 1.0)),
                         capabilities=json.dumps(list(p.get("capabilities", [])), ensure_ascii=False),
                         quota=json.dumps(dict(p.get("quota", {})), ensure_ascii=False),
-                        secrets_ref=(str(p["secrets"]) if p.get("secrets") else None),
+                        secrets_ref=_encode_secrets_ref(p.get("secrets")),
                         options=json.dumps(dict(p.get("options", {})), ensure_ascii=False),
                     )
                 )
