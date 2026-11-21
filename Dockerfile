@@ -21,6 +21,9 @@ RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
 
 # providers.yaml 仅作为首次初始化的可选种子；配置入库后以数据库为准，页面可改。
 COPY providers.yaml ./
+# schema 由 Alembic 管理，启动时 init_schema 会 upgrade head，迁移脚本必须进镜像。
+COPY alembic.ini ./
+COPY migrations ./migrations
 COPY --from=web /web/dist ./web/dist
 COPY asr_gateway ./asr_gateway
 
