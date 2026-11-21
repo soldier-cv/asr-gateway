@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+## v0.4.0 - 2026-11-21
+
+### Added
+- 供应商密钥改为页面内联配置：在「提供商」页直接填写 SecretId / SecretKey / AppId，作为对象存入配置库，网关直接解析；旧的 `env` / `env:TENCENT_2` / `secrets/*.env` 文件引用继续兼容。
+- 新增 Alembic 迁移 `7b1e2c3d4a5f`：`providers_config.secrets_ref` 从 `String(128)` 放宽为 `Text`，以容纳内联密钥 JSON。
+
+### Changed
+- 配置真相源统一到控制台：`.env.example` 移除 `TENCENT_SECRET_ID / SECRET_KEY / APP_ID`，云厂商密钥不再需要在 env 填写；README 环境变量表同步精简。
+
+### Fixed
+- 运行镜像补 COPY `alembic.ini` 与 `migrations/`，修复容器启动时 Alembic 找不到迁移脚本而崩溃的问题。注意：明文密钥现随配置落 `data/asr_gateway.db`，须控制该目录/文件权限。
+
 ## v0.3.0 - 2026-11-20
 
 ### Changed
