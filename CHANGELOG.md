@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## v0.4.1 - 2026-11-22
+
+### Fixed
+- 旧版 `create_all` 建库但 `alembic_version` 为空的存量库启动时，initial migration 重复建表导致容器静默 exit 3（v0.4.0 线上无法启动）：`init_schema` 检测到此情况先 stamp 到 initial 基线再升级到 head；新增回归测试（含幂等复跑）。
+
 ## v0.4.0 - 2026-11-21
 
 ### Added

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from .orm import (
@@ -131,6 +131,19 @@ class Store:
         # 否则从任意工作目录启动（如子进程/容器非 /app）都会找不到 migrations。
         cfg.set_main_option("script_location", str(project_root / "migrations"))
         cfg.set_main_option("sqlalchemy.url", self.url)
+        # 旧版由 create_all 建表的库：表已存在但 alembic_version 为空，
+        # 若直接从 base 跑 initial migration 会 CREATE TABLE 已存在的表并崩掉
+        # （v0.4.0 线上启动失败的根因）。检测到这种情况先 stamp 到 initial
+        # 基线，再升级到 head；全新库不受影响。
+        with self._lock, self._engine.connect() as conn:
+            inspector = inspect(self._engine)
+            versioned = (
+                conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
+                if inspector.has_table("alembic_version") else None
+            )
+            legacy = versioned is None and inspector.has_table("admin_users")
+        if legacy:
+            command.stamp(cfg, "06f73fe40181")
         # 迁移本身失败必须暴露：静默退回 create_all 会掩盖迁移错误，
         # 让库结构与迁移版本脱节（后续新增列永远不会被补上）。
         command.upgrade(cfg, "head")
