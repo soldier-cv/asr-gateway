@@ -167,6 +167,21 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 - `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；`schema_version` 表记录版本号，供后续迁移。
 - YAML 解析统一用 PyYAML（硬依赖），不再自带手写解析器。
 
+#### 旧库升级到 Alembic 管理的正确姿势（v0.4.0 事故复盘）
+
+v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存在但**没有版本记录**。此时直接升级到带 Alembic 的版本，启动兜底 `init_schema()` 会从 base revision 重跑 initial migration，`CREATE TABLE admin_users` 撞已存在的表，进程在打印 `Waiting for application startup.` 后**静默 exit 3**、容器无限重启且日志看不到 traceback。
+
+- **新装库**：无需干预，`upgrade head` 正常建表。
+- **存量库（有表无版本）**：`v0.4.1+` 的 `init_schema()` 会自动检测并先 `alembic stamp 06f73fe40181` 打基线，再 `upgrade head`；也可在部署前手工执行等价操作（容器镜像内带 alembic CLI）：
+  ```bash
+  docker run --rm --env-file /opt/deploy/asr-gateway/.env \
+    -v /opt/deploy/asr-gateway/data:/app/data -v /opt/deploy/asr-gateway/secrets:/app/secrets \
+    --entrypoint alembic 100.64.0.88:5000/asr-gateway:v0.4.1 stamp 06f73fe40181
+  # 同上命令把 stamp 换成 upgrade head 完成余下迁移
+  ```
+- **禁止**用「删库重建」来绕过：`tokens` / `usage_records` 有真实数据，且清库会丢配置真相源。若确认数据可弃（全新机器），才用清 data 目录重建的方式。
+- 迁移脚本必须进运行镜像（`Dockerfile` COPY `alembic.ini` + `migrations/`）；CI 测试里 `alembic upgrade head` 成功不代表生产挂载的旧库也兼容——升级前务必用旧库副本演练一次。
+
 ## 配置与存储
 
 可变配置（供应商账号、云厂商密钥、额度、超时、额度策略、对账开关）全部在**控制台页面**管理并落库，保存后即时热生效。env 只保留无法在页面配置的值（引导 Key、DATABASE_URL、首启设置项）。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
