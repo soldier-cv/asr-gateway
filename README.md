@@ -180,7 +180,7 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
   # 同上命令把 stamp 换成 upgrade head 完成余下迁移
   ```
 - **禁止**用「删库重建」来绕过：`tokens` / `usage_records` 有真实数据，且清库会丢配置真相源。若确认数据可弃（全新机器），才用清 data 目录重建的方式。
-- 迁移脚本必须进运行镜像（`Dockerfile` COPY `alembic.ini` + `migrations/`）；CI 测试里 `alembic upgrade head` 成功不代表生产挂载的旧库也兼容——升级前务必用旧库副本演练一次。
+- 迁移脚本必须进运行镜像（`Dockerfile` COPY `alembic.ini` + `migrations/`）；CI 测试里 `alembic upgrade head` 成功不代表生产挂载的旧库也兼容；升级前务必用旧库副本演练一次。
 
 ## 配置与存储
 

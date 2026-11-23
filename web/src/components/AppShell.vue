@@ -9,7 +9,7 @@
         </div>
       </div>
       <div class="header-actions">
-        <span class="shell-user">{{ auth.username || '管理员' }}</span>
+        <span class="user-chip"><span class="avatar">{{ (auth.username || '管').slice(0, 1).toUpperCase() }}</span>{{ auth.username || '管理员' }}</span>
         <button type="button" @click="openPwd">修改口令</button>
         <button type="button" @click="logout">退出登录</button>
       </div>

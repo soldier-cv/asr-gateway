@@ -34,68 +34,82 @@
             </div>
           </td>
         </tr>
-        <tr v-if="!rows.length"><td colspan="7">暂无账号</td></tr>
+        <tr v-if="!rows.length"><td colspan="7">
+          <div class="empty-state">
+            <div class="empty-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"></rect><rect x="3" y="14" width="18" height="6" rx="2"></rect></svg></div>
+            <b>还没有供应商账号</b>
+            <p>新增一个账号后即可在这里管理优先级、能力与额度</p>
+            <button type="button" class="primary" @click="openNew">+ 新增账号</button>
+          </div>
+        </td></tr>
       </tbody>
     </table></div>
 
-    <div v-if="dialogOpen" class="modal">
-      <div class="dialog" role="dialog" aria-modal="true" :aria-label="editing ? '编辑账号' : '新增账号'">
-        <h2>{{ editing ? '编辑账号' : '新增账号' }}</h2>
-        <p class="error-box" v-if="dialogError">{{ dialogError }}</p>
+    <div v-if="dialogOpen" class="modal" @click.self="dialogOpen = false">
+      <div class="dialog dialog-wide" role="dialog" aria-modal="true" :aria-label="editing ? '编辑账号' : '新增账号'">
+        <header class="dialog-head">
+          <h2>{{ editing ? '编辑账号' : '新增账号' }}</h2>
+          <button type="button" class="dialog-close" aria-label="关闭" @click="dialogOpen = false">×</button>
+        </header>
+        <div class="dialog-body">
+          <p class="error-box" v-if="dialogError">{{ dialogError }}</p>
+          <div class="dialog-col">
+            <h3>基础</h3>
+            <div class="grid-2">
+              <div><label>名称</label><input v-model="form.name" type="text" placeholder="例如 tencent-acc1"></div>
+              <div><label>平台类型</label><AppSelect v-model="form.type" :options="typeOptions" @change="onTypeChange" /></div>
+              <div><label>优先级（小者优先）</label><input v-model.number="form.priority" type="number"></div>
+              <div><label>权重</label><input v-model.number="form.weight" type="number" step="0.1"></div>
+            </div>
 
-        <h3>基础</h3>
-        <div class="grid-2">
-          <div><label>名称</label><input v-model="form.name" type="text" placeholder="例如 tencent-acc1"></div>
-          <div><label>平台类型</label><AppSelect v-model="form.type" :options="typeOptions" @change="onTypeChange" /></div>
-          <div><label>优先级（小者优先）</label><input v-model.number="form.priority" type="number"></div>
-          <div><label>权重</label><input v-model.number="form.weight" type="number" step="0.1"></div>
-        </div>
-
-        <h3>平台配置 · {{ form.type === 'tencent' ? '腾讯云' : '本地自建 ASR' }}</h3>
-        <div class="platform-box" v-if="form.type === 'tencent'">
-          <div class="grid-2">
-            <div><label>SecretId</label><input v-model="form.secrets.SECRET_ID" type="text" placeholder="腾讯云 SecretId"></div>
-            <div><label>SecretKey</label><input v-model="form.secrets.SECRET_KEY" type="password" placeholder="腾讯云 SecretKey"></div>
-            <div><label>AppId</label><input v-model="form.secrets.APP_ID" type="text" placeholder="实时流识别需要"></div>
+            <h3>平台配置 · {{ form.type === 'tencent' ? '腾讯云' : '本地自建 ASR' }}</h3>
+            <div class="platform-box" v-if="form.type === 'tencent'">
+              <div class="grid-3">
+                <div><label>SecretId</label><input v-model="form.secrets.SECRET_ID" type="text" placeholder="腾讯云 SecretId" autocomplete="off"></div>
+                <div><label>SecretKey</label><input v-model="form.secrets.SECRET_KEY" type="password" placeholder="腾讯云 SecretKey" autocomplete="new-password"></div>
+                <div><label>AppId</label><input v-model="form.secrets.APP_ID" type="text" placeholder="实时流识别需要" autocomplete="off"></div>
+              </div>
+              <div class="grid-3" style="margin-top:10px">
+                <div><label>地域 Region</label><input v-model="form.options.region" type="text" placeholder="ap-guangzhou"></div>
+                <div><label>对账时长单位</label><AppSelect v-model="form.options.usage_duration_unit" :options="durationUnitOptions" /></div>
+                <div><label>短音频引擎</label><input v-model="form.options.engine_short" type="text" placeholder="16k_zh"></div>
+                <div><label>录音文件引擎</label><input v-model="form.options.engine_file" type="text" placeholder="16k_zh"></div>
+                <div><label>实时流引擎</label><input v-model="form.options.engine_stream" type="text" placeholder="16k_zh"></div>
+              </div>
+            </div>
+            <div class="platform-box" v-else>
+              <div class="grid-2">
+                <div><label>服务地址 Base URL</label><input v-model="form.options.base_url" type="text" placeholder="http://127.0.0.1:8710"></div>
+                <div><label>模型 Model</label><input v-model="form.options.model" type="text" placeholder="sensevoice"></div>
+              </div>
+            </div>
           </div>
-          <div class="grid-2" style="margin-top:10px">
-            <div><label>地域 Region</label><input v-model="form.options.region" type="text" placeholder="ap-guangzhou"></div>
-            <div><label>对账时长单位</label><AppSelect v-model="form.options.usage_duration_unit" :options="durationUnitOptions" /></div>
-            <div><label>短音频引擎</label><input v-model="form.options.engine_short" type="text" placeholder="16k_zh"></div>
-            <div><label>录音文件引擎</label><input v-model="form.options.engine_file" type="text" placeholder="16k_zh"></div>
-            <div><label>实时流引擎</label><input v-model="form.options.engine_stream" type="text" placeholder="16k_zh"></div>
+
+          <div class="dialog-col">
+            <h3>可用能力</h3>
+            <div class="scopes">
+              <label v-for="cap in caps" :key="cap" class="cap-check">
+                <input type="checkbox" v-model="form.caps[cap]"> {{ capabilityLabel(cap) }} <small>{{ cap }}</small>
+              </label>
+            </div>
+
+            <h3>额度（按业务）</h3>
+            <div class="quota-rows">
+              <div v-for="cap in caps" :key="cap" class="quota-row">
+                <span class="quota-name">{{ capabilityLabel(cap) }} <small>{{ cap }}</small></span>
+                <AppSelect v-model="form.quota[cap].unit" :options="unitOptions" />
+                <input v-model.number="form.quota[cap].monthly" type="number" min="0" step="1" :disabled="form.quota[cap].unlimited">
+                <label class="inline"><input type="checkbox" v-model="form.quota[cap].unlimited"> 不限</label>
+              </div>
+            </div>
+
+            <label class="inline" style="margin-top:16px"><input type="checkbox" v-model="form.enabled"> 启用该账号</label>
           </div>
         </div>
-        <div class="platform-box" v-else>
-          <div class="grid-2">
-            <div><label>服务地址 Base URL</label><input v-model="form.options.base_url" type="text" placeholder="http://127.0.0.1:8710"></div>
-            <div><label>模型 Model</label><input v-model="form.options.model" type="text" placeholder="sensevoice"></div>
-          </div>
-        </div>
-
-        <h3>可用能力</h3>
-        <div class="scopes">
-          <label v-for="cap in caps" :key="cap" class="cap-check">
-            <input type="checkbox" v-model="form.caps[cap]"> {{ capabilityLabel(cap) }} <small>{{ cap }}</small>
-          </label>
-        </div>
-
-        <h3>额度（按业务）</h3>
-        <div class="quota-rows">
-          <div v-for="cap in caps" :key="cap" class="quota-row">
-            <span class="quota-name">{{ capabilityLabel(cap) }} <small>{{ cap }}</small></span>
-            <AppSelect v-model="form.quota[cap].unit" :options="unitOptions" />
-            <input v-model.number="form.quota[cap].monthly" type="number" min="0" step="1" :disabled="form.quota[cap].unlimited">
-            <label class="inline"><input type="checkbox" v-model="form.quota[cap].unlimited"> 不限</label>
-          </div>
-        </div>
-
-        <label class="inline" style="margin-top:14px"><input type="checkbox" v-model="form.enabled"> 启用该账号</label>
-
-        <div class="actions">
+        <footer class="dialog-foot">
           <button type="button" class="primary" :disabled="saving" @click="commit">保存</button>
           <button type="button" @click="dialogOpen = false">取消</button>
-        </div>
+        </footer>
       </div>
     </div>
   </section>
