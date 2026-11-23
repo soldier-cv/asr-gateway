@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+## v0.5.0 - 2026-11-23
+
+### Added
+- 百度智能云 ASR 适配器（`type: baidu`）：`short`（REST + access_token 缓存自动刷新，WAV 转裸 PCM）与 `stream`（实时 WS，MID_TEXT/FIN_TEXT/HEARTBEAT 映射为统一事件）。`err_no` 全量映射到网关统一错误码并保留原始码；配置 fail-fast 校验 AppID/API Key/Secret Key。长音频 `file` 暂不声明（文件转写最长 12h 返回，与网关 300s 同步轮询契约冲突）。
+- 内置中文测试样音（16kHz/16bit/单声道，约 3.3s，原文「你好，今天天气怎么样」）+ 管理面 `POST /admin/api/providers/<name>/recognition-test`：用样音对指定账号跑**真实识别**，绕过路由避免 failover 掩盖故障，失败时回传厂商原始错误码；计入该账号 short 额度，失败释放预占。仅管理员会话可调用，数据面令牌 403、未认证 401。
+- 控制台「提供商」页每个账号新增「识别测试」按钮与结果面板；新增账号弹窗支持百度平台类型与对应密钥/模型字段。审计新增 `provider.recognition_test`。
+
+### Changed
+- `net.py` 抽出禁代理 HTTP/WS 公共底座，新增 `baidu_http_client` / `baidu_ws_connect`；腾讯、本地客户端行为不变。
+- 百度的「测活」升级为真实鉴权探测（能否换取 access_token，非计费），其余类型仍只校验密钥与启用状态。
+- README 与 `providers.yaml` 补充百度接入说明、额度语义（后付费预算闸门）与已知限制。
+
 ## v0.4.2 - 2026-11-23
 
 ### Changed

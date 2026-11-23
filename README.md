@@ -4,7 +4,7 @@
 
 独立的多厂商 ASR 网关。调用方只认一个地址、一个 `X-API-Key`。用哪家厂商、哪个账号，由服务端 `providers.yaml` 决定，改配置热生效。
 
-默认监听 `0.0.0.0:8720`。当前账号池是腾讯云免费额度（可配多个账号）加本地自建 ASR（`127.0.0.1:8710`，SenseVoice）兜底。
+默认监听 `0.0.0.0:8720`。账号池支持腾讯云、百度智能云和本地自建 ASR（`127.0.0.1:8710`，SenseVoice）兜底；同一类型可配多个账号。百度目前提供 `short` / `stream` 两个能力（长音频 `file` 暂不声明，见「已知限制」）。
 
 ## 设计说明
 
@@ -189,7 +189,8 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
 存储层是 SQLAlchemy ORM，默认 sqlite（零运维）。设置 `DATABASE_URL` 即可切换到 PostgreSQL / MySQL（需装对应驱动，见 `requirements.txt`），业务代码不需要改动。管理接口：
 
 - `GET/PUT /admin/api/config`：读取 / 保存配置（settings + providers）。
-- `POST /admin/api/providers/<name>/probe`：账号一键测活。
+- `POST /admin/api/providers/<name>/probe`：账号一键测活。百度会额外真实验证 access_token 能否获取（非计费）。
+- `POST /admin/api/providers/<name>/recognition-test`：**用内置中文样音跑一次真实识别**，直接调用该账号的适配器，不经过路由（避免 failover 掩盖故障）、不消耗调用方令牌点数。失败时返回厂商原始错误码和描述，便于定位「密钥填错 / 能力没开 / 采样率不对」这类配置问题。这是**真实计费调用**，会计入该账号的 short 额度账；额度用尽时拒绝执行。返回体含 `ok`、`text`（识别结果）、`expected_text`（样音原文，仅供对照）、`error`。
 - `GET /admin/api/usage/calls?days=30&dimension=token|business&token_id=`：按时间区间与维度统计调用次数，返回逐日 `series`、按维度聚合的 `breakdown` 与按能力聚合的 `by_capability`。口径是 `token_usage` 成功调用流水，与 `GET /usage`（厂商额度快照）分开。
 - `GET /admin/api/audit?since=<unix秒>&actor=&action=&limit=`：按时间/操作者/事件过滤审计日志。
 
@@ -197,7 +198,11 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
 
 ## 账号池、路由、额度
 
-`providers.yaml` 里每一条是一个账号实例，不是一种厂商。同一个 `type: tencent` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。
+`providers.yaml` 里每一条是一个账号实例，不是一种厂商。同一个 `type` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。
+
+百度账号（`type: baidu`）的 `secrets` 需要 `APP_ID` / `API_KEY` / `SECRET_KEY` 三项（页面「提供商」新增账号时直接填，落库）；`options` 可选 `dev_pid_short`（默认 1537）、`dev_pid_stream`（默认 15372）、`cuid`（默认 `asr-gateway`）。短识别走 REST + access_token（适配器内缓存并在过期前自动刷新，Secret Key 变更会触发换新）；实时识别走 `wss://vop.baidu.com/realtime_asr`，固定 16kHz/16bit 单声道，采样率不符会在建连阶段直接报错而不静默降级。百度的实测错误码（如 3302 鉴权失败、3305 日量超限、3301 音频质量差）会映射成网关统一错误码并带入原始 `err_no`。
+
+注意百度的计价语义：短识别/文件转写是后付费按量阶梯计价 + 次数包/时长包，网关里该账号的 `monthly` 是**自设预算闸门**（到顶后网关不再转发），并不能阻止厂商侧已发生的费用。这与腾讯的「免费额度硬上限」不同，配置时请知悉。遥测对账目前仍只支持腾讯 `GetUsageByDate`（`settings.reconcile.biz_map` 是全局一份），百度账号的对账会返回 skipped，本地计量以其自身流水为准。
 
 路由顺序：
 
@@ -364,4 +369,5 @@ export ASR_GATEWAY_MCP_API_KEY='asr_live_...'   # 或不设，回退到 ASR_GATE
 - 真实腾讯云识别、真实 `GetUsageByDate` 网络调用、与现网 8710 的联调不在自动化测试里。它们需要真实账号、会产生费用或依赖在线服务。对账「只升不降」用假的远端用量测过，没有打到腾讯。
 - TTS 只有接口，没有厂商实现。
 - 热重载看的是 `(mtime, size)`。只改文件内容、mtime 和大小都没变时，要等 `SIGHUP` 才会重读。
+- 百度适配器暂不支持长音频 `file`：其音频文件转写一般 12 小时内返回，与网关 file 通道 300 秒同步轮询契约冲突；如需接入要先单独定义异步任务策略。百度实时识别不支持断网补发（需客户端自行按 `end_time` 续传），网关目前按普通流透传。百度账号的远端用量对账未接入（见上文「账号池、路由、额度」）。
 - 自然月按网关进程的本地时区计算，没有单独的时区配置项。

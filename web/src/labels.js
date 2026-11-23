@@ -30,6 +30,7 @@ export const AUDIT_ACTIONS = {
   'token.revoke': '吊销令牌',
   'config.save': '保存配置',
   'provider.probe': '账号测活',
+  'provider.recognition_test': '识别测试（真实调用）',
   'audit.purge': '清理过期日志',
 }
 

@@ -30,6 +30,7 @@
               <button type="button" @click="toggle(p)">{{ p.enabled ? '停用' : '启用' }}</button>
               <button type="button" @click="openEdit(p)">编辑</button>
               <button type="button" :disabled="busy[p.name]" @click="probe(p)">测活</button>
+              <button type="button" :disabled="busy[p.name]" title="用内置样音发起真实识别，会产生厂商用量并计入该账号 short 额度" @click="recTest(p)">识别测试</button>
               <button type="button" class="danger" @click="remove(p)">{{ armed[p.name] ? '确认删除' : '删除' }}</button>
             </div>
           </td>
@@ -44,6 +45,23 @@
         </td></tr>
       </tbody>
     </table></div>
+
+    <div v-if="testResult" class="rec-test-result">
+      <h3>
+        识别测试 · {{ testResult.provider }}
+        <span class="badge" :data-tone="testResult.ok ? 'success' : 'error'">{{ testResult.ok ? '成功' : '失败' }}</span>
+      </h3>
+      <template v-if="testResult.ok">
+        <p><b>样音原文</b>：{{ testResult.sample.expected_text }}</p>
+        <p><b>识别结果</b>：{{ testResult.text || '（空）' }}</p>
+        <p class="muted">识别结果不保证逐字一致；本次为真实调用，已计入该账号 short 额度。</p>
+      </template>
+      <template v-else>
+        <p><b>错误码</b>：{{ testResult.error.code }}</p>
+        <p><b>错误信息</b>：{{ testResult.error.message }}</p>
+        <p class="muted">{{ testResult.note || '请核对密钥、能力、额度与网络后重试。' }}</p>
+      </template>
+    </div>
 
     <div v-if="dialogOpen" class="modal" @click.self="dialogOpen = false">
       <div class="dialog dialog-wide" role="dialog" aria-modal="true" :aria-label="editing ? '编辑账号' : '新增账号'">
@@ -62,7 +80,7 @@
               <div><label>权重</label><input v-model.number="form.weight" type="number" step="0.1"></div>
             </div>
 
-            <h3>平台配置 · {{ form.type === 'tencent' ? '腾讯云' : '本地自建 ASR' }}</h3>
+            <h3>平台配置 · {{ typeLabels[form.type] || form.type }}</h3>
             <div class="platform-box" v-if="form.type === 'tencent'">
               <div class="grid-3">
                 <div><label>SecretId</label><input v-model="form.secrets.SECRET_ID" type="text" placeholder="腾讯云 SecretId" autocomplete="off"></div>
@@ -76,6 +94,19 @@
                 <div><label>录音文件引擎</label><input v-model="form.options.engine_file" type="text" placeholder="16k_zh"></div>
                 <div><label>实时流引擎</label><input v-model="form.options.engine_stream" type="text" placeholder="16k_zh"></div>
               </div>
+            </div>
+            <div class="platform-box" v-else-if="form.type === 'baidu'">
+              <div class="grid-3">
+                <div><label>AppID</label><input v-model="form.secrets.APP_ID" type="text" placeholder="百度应用 AppID" autocomplete="off"></div>
+                <div><label>API Key</label><input v-model="form.secrets.API_KEY" type="text" placeholder="百度 API Key" autocomplete="off"></div>
+                <div><label>Secret Key</label><input v-model="form.secrets.SECRET_KEY" type="password" placeholder="百度 Secret Key" autocomplete="new-password"></div>
+              </div>
+              <div class="grid-3" style="margin-top:10px">
+                <div><label>短识别模型 dev_pid</label><input v-model.number="form.options.dev_pid_short" type="number" placeholder="1537"></div>
+                <div><label>实时模型 dev_pid</label><input v-model.number="form.options.dev_pid_stream" type="number" placeholder="15372"></div>
+                <div><label>CUID</label><input v-model="form.options.cuid" type="text" placeholder="asr-gateway"></div>
+              </div>
+              <p class="note">实时识别固定 16kHz 单声道；暂不提供长音频 file 能力。</p>
             </div>
             <div class="platform-box" v-else>
               <div class="grid-2">
@@ -125,8 +156,10 @@ const emit = defineEmits(['flash'])
 const caps = CAPABILITIES.map((c) => c.key)
 const typeOptions = [
   { value: 'tencent', label: '腾讯云 Tencent' },
+  { value: 'baidu', label: '百度智能云 Baidu' },
   { value: 'local', label: '本地自建 Local' },
 ]
+const typeLabels = { tencent: '腾讯云', baidu: '百度智能云', local: '本地自建 ASR' }
 const durationUnitOptions = [
   { value: 'second', label: '秒' },
   { value: 'hour', label: '小时' },
@@ -137,6 +170,7 @@ const rows = ref([])
 const busy = reactive({})
 const armed = reactive({})
 const error = ref('')
+const testResult = ref(null)
 const dialogOpen = ref(false)
 const dialogError = ref('')
 const editing = ref(null)
@@ -153,9 +187,10 @@ function emptyForm() {
     name: '', type: 'tencent', enabled: true, priority: 10, weight: 1,
     caps: { short: false, file: false, stream: false },
     quota: emptyQuota(),
-    secrets: { SECRET_ID: '', SECRET_KEY: '', APP_ID: '' },
+    secrets: { SECRET_ID: '', SECRET_KEY: '', APP_ID: '', API_KEY: '' },
     options: { region: 'ap-guangzhou', usage_duration_unit: 'second',
-               engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh' },
+               engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh',
+               dev_pid_short: 1537, dev_pid_stream: 15372, cuid: 'asr-gateway' },
   }
 }
 
@@ -171,6 +206,7 @@ function toForm(p) {
       SECRET_ID: p.secrets.SECRET_ID || '',
       SECRET_KEY: p.secrets.SECRET_KEY || '',
       APP_ID: p.secrets.APP_ID || '',
+      API_KEY: p.secrets.API_KEY || '',
     }
   }
   for (const c of caps) {
@@ -181,6 +217,10 @@ function toForm(p) {
   if (p.type === 'local') {
     f.options = { base_url: (p.options || {}).base_url || 'http://127.0.0.1:8710',
                   model: (p.options || {}).model || 'sensevoice' }
+  } else if (p.type === 'baidu') {
+    f.options = { dev_pid_short: (p.options || {}).dev_pid_short ?? 1537,
+                  dev_pid_stream: (p.options || {}).dev_pid_stream ?? 15372,
+                  cuid: (p.options || {}).cuid || 'asr-gateway' }
   } else {
     f.options = { region: (p.options || {}).region || 'ap-guangzhou',
                   usage_duration_unit: (p.options || {}).usage_duration_unit || 'second',
@@ -194,6 +234,8 @@ function toForm(p) {
 function onTypeChange() {
   if (form.type === 'local') {
     form.options = { base_url: 'http://127.0.0.1:8710', model: 'sensevoice' }
+  } else if (form.type === 'baidu') {
+    form.options = { dev_pid_short: 1537, dev_pid_stream: 15372, cuid: 'asr-gateway' }
   } else {
     form.options = { region: 'ap-guangzhou', usage_duration_unit: 'second',
                      engine_short: '16k_zh', engine_file: '16k_zh', engine_stream: '16k_zh' }
@@ -209,18 +251,29 @@ function fromForm(base) {
       ? { unit: form.quota[c].unit, unlimited: true }
       : { unit: form.quota[c].unit, monthly: Number(form.quota[c].monthly) }
   }
-  const secrets = form.type === 'tencent'
-    ? {
-        SECRET_ID: form.secrets.SECRET_ID.trim(),
-        SECRET_KEY: form.secrets.SECRET_KEY.trim(),
-        APP_ID: form.secrets.APP_ID.trim(),
-      }
-    : null
-  const options = form.type === 'tencent'
-    ? { region: form.options.region.trim(), usage_duration_unit: form.options.usage_duration_unit,
-        engine_short: form.options.engine_short.trim(), engine_file: form.options.engine_file.trim(),
-        engine_stream: form.options.engine_stream.trim() }
-    : { base_url: form.options.base_url.trim(), model: form.options.model.trim() }
+  let secrets = null
+  let options = {}
+  if (form.type === 'tencent') {
+    secrets = {
+      SECRET_ID: form.secrets.SECRET_ID.trim(),
+      SECRET_KEY: form.secrets.SECRET_KEY.trim(),
+      APP_ID: form.secrets.APP_ID.trim(),
+    }
+    options = { region: form.options.region.trim(), usage_duration_unit: form.options.usage_duration_unit,
+                engine_short: form.options.engine_short.trim(), engine_file: form.options.engine_file.trim(),
+                engine_stream: form.options.engine_stream.trim() }
+  } else if (form.type === 'baidu') {
+    secrets = {
+      APP_ID: form.secrets.APP_ID.trim(),
+      API_KEY: form.secrets.API_KEY.trim(),
+      SECRET_KEY: form.secrets.SECRET_KEY.trim(),
+    }
+    options = { dev_pid_short: Number(form.options.dev_pid_short),
+                dev_pid_stream: Number(form.options.dev_pid_stream),
+                cuid: form.options.cuid.trim() || 'asr-gateway' }
+  } else {
+    options = { base_url: form.options.base_url.trim(), model: form.options.model.trim() }
+  }
   return {
     ...(base || {}),
     name: form.name.trim(),
@@ -310,6 +363,16 @@ async function probe(p) {
   } catch (err) { emit('flash', err.message) }
   finally { busy[p.name] = false }
 }
+async function recTest(p) {
+  busy[p.name] = true
+  try {
+    testResult.value = await post(`/admin/api/providers/${encodeURIComponent(p.name)}/recognition-test`)
+    emit('flash', testResult.value.ok
+      ? `${p.name}：识别测试成功`
+      : `${p.name}：识别测试失败 - ${testResult.value.error.message}`)
+  } catch (err) { emit('flash', err.message) }
+  finally { busy[p.name] = false }
+}
 async function reload() {
   try {
     await get('/health')
@@ -319,3 +382,23 @@ async function reload() {
 }
 onMounted(load)
 </script>
+
+<style scoped>
+.rec-test-result {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  font-size: 0.867rem;
+}
+.rec-test-result h3 {
+  margin: 0 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+}
+.rec-test-result p { margin: 4px 0; }
+.rec-test-result .muted { color: var(--muted); }
+</style>

@@ -177,6 +177,91 @@ class Engine:
         provider = self.registry.get(spec, pool.settings)
         return await provider.probe()
 
+    async def test_provider_recognition(self, name: str) -> dict[str, Any]:
+        """用内置样音对指定账号做一次**真实** short 识别。
+
+        为什么绕过 Router 和令牌：
+            * 测试要验证的是「这一个账号」的密钥、协议、返回值解析是否正确。
+              走路由会 failover 到别的账号，恰好把故障掩盖掉。
+            * 测试由管理员发起，不该消耗调用方令牌的点数。
+
+        但厂商侧确实产生了用量，所以仍然对该账号的 short 额度做 reserve/commit：
+        本地计量与厂商账单保持一致，避免「测试免费」的错觉导致额度算错。
+        失败时释放预占（厂商可能已计费但拒绝识别，这种情况由远端对账兜底）。
+
+        失败以 ``{"ok": false, "error": {...}}`` 返回而不是抛 HTTP 异常，
+        与 ``probe`` 保持一致：页面要把厂商的原始错误码显示出来给用户排障。
+        """
+        from .errors import BadRequest, GatewayError, NotFound, QuotaExceeded
+        from .providers.base import AudioInput
+        from .samples import sample_meta, short_sample
+
+        pool = self.config.snapshot()
+        spec = pool.find(name)
+        if spec is None:
+            raise NotFound(f"账号 {name} 不存在")
+        if not spec.enabled:
+            raise BadRequest(f"账号 {name} 已停用，请先启用再做识别测试")
+        if "short" not in spec.capabilities:
+            raise BadRequest(f"账号 {name} 未声明 short 能力，无法用短音频测试")
+
+        sample = short_sample()
+        provider = self.registry.get(spec, pool.settings)
+        reservation = await self.quota.reserve(spec, "short", estimate_base=1.0)
+        if reservation is None:
+            raise QuotaExceeded(
+                f"账号 {name} 的 short 额度已用尽；识别测试会在厂商侧产生真实用量，无法执行"
+            )
+
+        payload: dict[str, Any] = {
+            "provider": name,
+            "provider_type": spec.type,
+            "sample": sample_meta(),
+        }
+        try:
+            result = await provider.transcribe_short(
+                AudioInput(
+                    data=sample.data,
+                    filename=sample.filename,
+                    format=sample.format,
+                    sample_rate=sample.sample_rate,
+                    channels=1,
+                    language="zh",
+                    duration_seconds=sample.duration_seconds,
+                    content_type="audio/wav",
+                )
+            )
+        except GatewayError as exc:
+            await self.quota.release(reservation)
+            payload.update(
+                ok=False,
+                error={"code": str(exc.code), "message": exc.message, "details": exc.details},
+            )
+            return payload
+        except Exception as exc:  # noqa: BLE001 - 未知异常也要把信息带回页面，便于排障
+            await self.quota.release(reservation)
+            payload.update(
+                ok=False,
+                error={"code": "INTERNAL_ERROR", "message": f"识别测试异常：{exc}"},
+            )
+            return payload
+
+        await self.quota.commit(
+            reservation,
+            actual_base=1.0,
+            duration_seconds=sample.duration_seconds,
+            request_id=result.request_id,
+        )
+        payload.update(
+            ok=True,
+            text=result.text,
+            expected_text=sample.expected_text,
+            duration_seconds=sample.duration_seconds,
+            request_id=result.request_id,
+            note="真实调用，已计入该账号 short 额度；期望文本仅供对照，识别结果不保证逐字一致",
+        )
+        return payload
+
     async def aclose(self) -> None:
         self.tokens.close()
         await self.reconciler.stop()

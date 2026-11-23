@@ -72,6 +72,27 @@ providers:
       # GetUsageByDate 的 Duration 单位（second | hour），腾讯文档未明确时的兜底开关
       usage_duration_unit: second
 
+  # ---------------- 百度智能云账号（页面新增时直接填 AppID/API Key/Secret Key） ----------------
+  # 也可用 secrets: env 读取 BAIDU_APP_ID / BAIDU_API_KEY / BAIDU_SECRET_KEY。
+  # 百度暂不提供 file 能力（文件转写最长 12 小时，与网关 300s 同步轮询冲突）。
+  # - name: baidu-acc1
+  #   type: baidu
+  #   enabled: true
+  #   priority: 20
+  #   weight: 1
+  #   capabilities: [short, stream]
+  #   secrets:
+  #     APP_ID: "105000001"
+  #     API_KEY: "your-baidu-api-key"
+  #     SECRET_KEY: "your-baidu-secret-key"
+  #   quota:
+  #     short: {monthly: 1000, unit: count}
+  #     stream: {monthly: 5, unit: hour}
+  #   options:
+  #     dev_pid_short: 1537
+  #     dev_pid_stream: 15372
+  #     cuid: asr-gateway
+
   # ---------------- 腾讯云账号 2（第二个额度池） ----------------
   - name: tencent-acc2
     type: tencent

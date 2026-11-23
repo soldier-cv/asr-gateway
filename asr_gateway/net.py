@@ -29,9 +29,12 @@ from websockets.asyncio.client import connect as _ws_connect
 
 logger = logging.getLogger(__name__)
 
-# 腾讯云 ASR 服务端（国内站）
+# 厂商 ASR 服务端（国内直连）
 TENCENT_API_ENDPOINT = "asr.tencentcloudapi.com"
 TENCENT_WS_HOST = "asr.cloud.tencent.com"
+BAIDU_TOKEN_ENDPOINT = "aip.baidubce.com"
+BAIDU_SHORT_ENDPOINT = "vop.baidu.com"
+BAIDU_WS_HOST = "vop.baidu.com"
 
 PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
@@ -89,13 +92,26 @@ def sdk_patch_applied() -> bool:
 # --------------------------------------------------------------------------- #
 # httpx / websockets 工厂
 # --------------------------------------------------------------------------- #
-def tencent_http_client(**kwargs: Any) -> httpx.AsyncClient:
-    """腾讯云 HTTP 客户端：禁用环境变量代理 + 禁用重定向跟随。"""
-    kwargs.setdefault("timeout", httpx.Timeout(30.0, connect=10.0))
+def _direct_http_client(**kwargs: Any) -> httpx.AsyncClient:
+    """所有厂商 HTTP 客户端的共同底座：强制不读代理环境变量。"""
     kwargs["trust_env"] = False  # 关键：忽略 HTTP(S)_PROXY / .netrc
     kwargs.pop("proxy", None)
     kwargs.pop("proxies", None)
     return httpx.AsyncClient(**kwargs)
+
+
+def _direct_ws_connect(uri: str, **kwargs: Any) -> Any:
+    """所有厂商 WS 客户端的共同底座：``proxy=None`` 强制直连。"""
+    kwargs["proxy"] = None  # websockets>=14 默认 proxy=True（读环境变量），必须显式关掉
+    kwargs.setdefault("open_timeout", 10.0)
+    kwargs.setdefault("close_timeout", 5.0)
+    return _ws_connect(uri, **kwargs)
+
+
+def tencent_http_client(**kwargs: Any) -> httpx.AsyncClient:
+    """腾讯云 HTTP 客户端：禁用环境变量代理 + 禁用重定向跟随。"""
+    kwargs.setdefault("timeout", httpx.Timeout(30.0, connect=10.0))
+    return _direct_http_client(**kwargs)
 
 
 def local_http_client(**kwargs: Any) -> httpx.AsyncClient:
@@ -105,26 +121,31 @@ def local_http_client(**kwargs: Any) -> httpx.AsyncClient:
     连本地回环都会打到代理上），这类故障极难排查。
     """
     kwargs.setdefault("timeout", httpx.Timeout(120.0, connect=5.0))
-    kwargs["trust_env"] = False
-    kwargs.pop("proxy", None)
-    kwargs.pop("proxies", None)
-    return httpx.AsyncClient(**kwargs)
+    return _direct_http_client(**kwargs)
+
+
+def baidu_http_client(**kwargs: Any) -> httpx.AsyncClient:
+    """百度智能云 ASR 的 HTTP 客户端：与腾讯同样禁代理。
+
+    音频内容与 API Key / Secret Key 不得经第三方出口；百度对境外出口同样有限制。
+    """
+    kwargs.setdefault("timeout", httpx.Timeout(30.0, connect=10.0))
+    return _direct_http_client(**kwargs)
 
 
 def tencent_ws_connect(uri: str, **kwargs: Any) -> Any:
     """腾讯云实时语音识别 WebSocket 连接：``proxy=None`` 强制直连。"""
-    kwargs["proxy"] = None  # websockets>=14 默认 proxy=True（读环境变量），必须显式关掉
-    kwargs.setdefault("open_timeout", 10.0)
-    kwargs.setdefault("close_timeout", 5.0)
-    return _ws_connect(uri, **kwargs)
+    return _direct_ws_connect(uri, **kwargs)
 
 
 def local_ws_connect(uri: str, **kwargs: Any) -> Any:
     """本地自建 ASR 的 WS 连接（同样直连，不走代理）。"""
-    kwargs["proxy"] = None
-    kwargs.setdefault("open_timeout", 10.0)
-    kwargs.setdefault("close_timeout", 5.0)
-    return _ws_connect(uri, **kwargs)
+    return _direct_ws_connect(uri, **kwargs)
+
+
+def baidu_ws_connect(uri: str, **kwargs: Any) -> Any:
+    """百度实时识别 WS（wss://vop.baidu.com/realtime_asr），同样禁代理。"""
+    return _direct_ws_connect(uri, **kwargs)
 
 
 # 兼容别名：让测试可以统一打桩

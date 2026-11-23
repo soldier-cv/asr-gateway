@@ -15,6 +15,7 @@ from typing import Callable
 from ..config import ProviderSpec, Settings
 from ..errors import ConfigError
 from .base import ASRProvider
+from .baidu import BaiduProvider
 from .local import LocalProvider
 from .tencent import TencentProvider
 
@@ -24,6 +25,7 @@ ProviderBuilder = Callable[[ProviderSpec, Settings], ASRProvider]
 
 BUILDERS: dict[str, ProviderBuilder] = {
     "tencent": TencentProvider,
+    "baidu": BaiduProvider,
     "local": LocalProvider,
 }
 

@@ -683,6 +683,19 @@ def create_app(
         _audit(request, engine, "provider.probe", target=name, outcome="ok" if result.get("ok") else "error")
         return result
 
+    @app.post("/admin/api/providers/{name}/recognition-test")
+    async def recognition_test(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        """内置样音真实识别测试（管理面专用，非计费绕过：见 Engine 注释）。"""
+        result = await engine.test_provider_recognition(name)
+        _audit(
+            request, engine, "provider.recognition_test", target=name,
+            outcome="ok" if result.get("ok") else "error",
+            detail={"code": (result.get("error") or {}).get("code")},
+        )
+        return result
+
     # ------------------------------------------------------------------ #
     # 管理面：日志审计（查询 + 清理策略）
     # ------------------------------------------------------------------ #

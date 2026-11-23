@@ -28,13 +28,14 @@ from .errors import ConfigError
 logger = logging.getLogger(__name__)
 
 CAPABILITIES = ("short", "file", "stream")
-PROVIDER_TYPES = ("tencent", "local")
+PROVIDER_TYPES = ("tencent", "local", "baidu")
 QUOTA_UNITS = ("count", "hour", "second")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # 各厂商类型必需的密钥字段（缺一即 fail-fast，绝不用「空密钥」继续跑）
 REQUIRED_SECRETS: dict[str, tuple[str, ...]] = {
     "tencent": ("SECRET_ID", "SECRET_KEY"),
+    "baidu": ("APP_ID", "API_KEY", "SECRET_KEY"),
     "local": (),
 }
 
