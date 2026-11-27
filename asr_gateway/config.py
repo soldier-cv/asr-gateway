@@ -39,6 +39,20 @@ REQUIRED_SECRETS: dict[str, tuple[str, ...]] = {
     "local": (),
 }
 
+# 各厂商类型支持的能力集合（禁止配置不支持的能力导致运行时报错）
+SUPPORTED_CAPABILITIES: dict[str, frozenset[str]] = {
+    "tencent": frozenset({"short", "file", "stream"}),
+    "baidu": frozenset({"short", "stream"}),
+    "local": frozenset({"short", "stream"}),
+}
+
+# secrets: env 的默认环境变量前缀（按厂商类型区分）
+DEFAULT_ENV_PREFIX: dict[str, str] = {
+    "tencent": "TENCENT",
+    "baidu": "BAIDU",
+    "local": "LOCAL",
+}
+
 
 # --------------------------------------------------------------------------- #
 # .env 加载（不引入 python-dotenv，20 行足够）
@@ -342,13 +356,19 @@ def _parse_settings(raw: Any) -> Settings:
     )
 
 
-def resolve_secrets(spec: Any, *, base_dir: Path, env: Mapping[str, str]) -> dict[str, str]:
-    """解析账号的密钥来源。返回统一字段名：{"SECRET_ID", "SECRET_KEY", "APP_ID"}。
+def resolve_secrets(
+    spec: Any,
+    *,
+    base_dir: Path,
+    env: Mapping[str, str],
+    provider_type: str = "tencent",
+) -> dict[str, str]:
+    """解析账号的密钥来源。
 
     支持四种写法：
-      0. 内联对象 ``{"SECRET_ID": ..., "SECRET_KEY": ..., "APP_ID": ...}`` —— 页面直填（推荐）
-      1. ``secrets: secrets/tencent-acc1.env``  —— 独立 env 文件（兼容旧配置）
-      2. ``secrets: env``                        —— 从进程环境读 ``TENCENT_*``
+      0. 内联对象 ``{"SECRET_ID": ..., "SECRET_KEY": ..., "APP_ID": ...}`` —— 页面直填
+      1. ``secrets: secrets/tencent-acc1.env``  —— 独立 env 文件
+      2. ``secrets: env``                        —— 按厂商类型读默认前缀（TENCENT_* / BAIDU_*）
       3. ``secrets: env:TENCENT_2``              —— 从进程环境读 ``TENCENT_2_*``
     """
     if not spec:
@@ -357,7 +377,7 @@ def resolve_secrets(spec: Any, *, base_dir: Path, env: Mapping[str, str]) -> dic
         return {str(k).strip(): str(v).strip() for k, v in spec.items() if str(v).strip()}
     spec = str(spec).strip()
     if spec == "env":
-        prefix = "TENCENT"
+        prefix = DEFAULT_ENV_PREFIX.get(provider_type, "TENCENT")
         out = {}
         for key, value in env.items():
             if key.startswith(prefix + "_"):
@@ -417,6 +437,12 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
         raise ConfigError(f"账号 {name} 的 capabilities 含未知能力：{sorted(unknown)}")
     if not caps:
         raise ConfigError(f"账号 {name} 必须声明至少一个 capability")
+    unsupported = caps - SUPPORTED_CAPABILITIES.get(ptype, frozenset(CAPABILITIES))
+    if unsupported:
+        raise ConfigError(
+            f"账号 {name}（type={ptype}）不支持能力 {sorted(unsupported)}，"
+            f"该类型仅支持 {sorted(SUPPORTED_CAPABILITIES.get(ptype, frozenset()))}"
+        )
     quota_raw = raw.get("quota") or {}
     if not isinstance(quota_raw, Mapping):
         raise ConfigError(
@@ -440,7 +466,11 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
     if not isinstance(options, Mapping):
         raise ConfigError(f"账号 {name} 的 options 必须是 mapping")
     secrets_spec = raw.get("secrets")
-    secrets = resolve_secrets(secrets_spec, base_dir=base_dir, env=env) if secrets_spec else {}
+    secrets = (
+        resolve_secrets(secrets_spec, base_dir=base_dir, env=env, provider_type=ptype)
+        if secrets_spec
+        else {}
+    )
     enabled = _as_bool(raw.get("enabled"), default=True)
     if enabled:
         required = REQUIRED_SECRETS[ptype]
@@ -451,6 +481,8 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
                 f"secrets 来源：{secrets_spec or '(未配置)'}。"
                 "缺失即 fail-fast：绝不用空密钥继续运行。"
             )
+        if ptype == "baidu" and "stream" in caps and not str(secrets.get("APP_ID", "")).strip().isdigit():
+            raise ConfigError(f"账号 {name}（type=baidu）的 APP_ID 必须为纯数字，得到 {secrets.get('APP_ID')!r}")
     return ProviderSpec(
         name=name,
         type=ptype,

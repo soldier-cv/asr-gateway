@@ -425,6 +425,20 @@ class TencentProvider(ASRProvider):
             return raw if self.usage_duration_unit == "second" else raw * 3600.0
         return None
 
+    async def probe(self) -> dict[str, Any]:
+        """腾讯云账号配置自检（非计费）：校验核心密钥及 stream 所需的 APP_ID。"""
+        base = await super().probe()
+        if not base["ok"]:
+            return base
+        if "stream" in self.capabilities and not self.app_id:
+            return {
+                **base,
+                "ok": False,
+                "missing_secrets": ["APP_ID"],
+                "detail": "已勾选实时流（stream）能力，但未配置 APP_ID",
+            }
+        return {**base, "detail": f"配置与密钥校验通过（地域 {self.region}，未发起计费调用）"}
+
     def close_sync(self) -> None:
         self._client = None
 

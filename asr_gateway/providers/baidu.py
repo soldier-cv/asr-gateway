@@ -121,11 +121,22 @@ class BaiduProvider(ASRProvider):
         return self._client
 
     def close_sync(self) -> None:
-        if self._client is not None:
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        # httpx.AsyncClient 只有异步 aclose()；若当前线程存在运行中的事件循环，异步调度关闭。
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose):
             try:
-                self._client.close()
-            finally:
-                self._client = None
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(aclose())
+            return
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -318,12 +329,20 @@ class BaiduStreamSession(StreamSession):
         self._sn = str(uuid.uuid4())
 
     async def start(self) -> None:
+        try:
+            app_id_int = int(self._provider.app_id)
+        except (TypeError, ValueError) as exc:
+            raise ProviderError(
+                f"百度实时识别配置错误：APP_ID 必须为数字，当前为 {self._provider.app_id!r}",
+                provider=self.provider, provider_type="baidu",
+                retryable=False, code=ErrorCode.CONFIG_ERROR,
+            ) from exc
         uri = f"{self._provider.ws_uri}?sn={self._sn}"
         self._cm = net.baidu_ws_connect(uri, max_size=8 * 1024 * 1024)
         start_frame = {
             "type": "START",
             "data": {
-                "appid": int(self._provider.app_id),
+                "appid": app_id_int,
                 "appkey": self._provider.api_key,
                 "dev_pid": self._provider.dev_pid_stream,
                 "cuid": self._provider.cuid,

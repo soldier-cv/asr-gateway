@@ -259,12 +259,21 @@ class QuotaManager:
         return True
 
 
+def quota_unit_label(unit: str | None) -> str:
+    """把配额单位枚举转成中文展示单位。"""
+    if unit == "count":
+        return "次"
+    if unit == "second":
+        return "秒"
+    return "小时"
+
+
 def quota_exceeded_message(pool_specs: list[tuple[ProviderSpec, Remaining]], *, biz: str) -> str:
     """池内全部账号额度用尽时的中文提示（必须说清：已用/总额度/重置日期/建议）。"""
     lines = [f"ASR 免费额度已用尽：业务 [{biz}] 在账号池内没有任何可用额度。"]
     for spec, rem in pool_specs:
         quota = spec.quota_for(biz)
-        display_unit = "次" if (quota and quota.unit == "count") else "小时"
+        display_unit = quota_unit_label(quota.unit if quota else None)
         limit = rem.limit_base
         if quota is not None and limit is not None:
             used_disp = quota.from_base(rem.used_base)

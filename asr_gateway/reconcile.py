@@ -31,6 +31,7 @@ class Reconciler:
         self.registry = registry
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        self._interval_hours: float | None = None
         self.last_run: dict[str, Any] | None = None
 
     async def run_once(self, *, day: str | None = None) -> dict[str, Any]:
@@ -86,10 +87,11 @@ class Reconciler:
         return self.last_run
 
     async def loop(self) -> None:
-        """每日一次的后台对账。仅在 settings.reconcile.enabled 时启动。"""
-        settings = self.config.snapshot().settings
-        interval = max(300.0, settings.reconcile.interval_hours * 3600.0)
+        """后台对账循环。每轮动态读取配置中的对账间隔，支持热更新。"""
         while not self._stop.is_set():
+            settings = self.config.snapshot().settings
+            interval = max(300.0, float(settings.reconcile.interval_hours) * 3600.0)
+            self._interval_hours = float(settings.reconcile.interval_hours)
             try:
                 await self.run_once()
             except Exception:  # noqa: BLE001 - 后台任务绝不因异常退出
@@ -102,7 +104,38 @@ class Reconciler:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._stop.clear()
+            self._interval_hours = float(self.config.snapshot().settings.reconcile.interval_hours)
             self._task = asyncio.create_task(self.loop(), name="asr-usage-reconcile")
+
+    def resync(self, settings: Any) -> None:
+        """配置热更新后同步对账后台任务：按最新开关与周期启停或重建。"""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        enabled = bool(settings.reconcile.enabled)
+        target_hours = float(settings.reconcile.interval_hours)
+        running = self._task is not None and not self._task.done()
+        if not enabled:
+            if running:
+                self._stop.set()
+                if self._task is not None:
+                    self._task.cancel()
+                self._task = None
+                self._interval_hours = None
+                logger.info("远端对账已按最新配置停止")
+            return
+        if not running:
+            self.start()
+            logger.info("远端对账已按最新配置启动（间隔 %.1f 小时）", target_hours)
+            return
+        if self._interval_hours is not None and self._interval_hours != target_hours:
+            self._stop.set()
+            if self._task is not None:
+                self._task.cancel()
+            self._task = None
+            self.start()
+            logger.info("远端对账周期已热更新为 %.1f 小时", target_hours)
 
     async def stop(self) -> None:
         self._stop.set()

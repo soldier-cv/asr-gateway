@@ -30,6 +30,7 @@ class ErrorCode(StrEnum):
     CONCURRENT_LIMIT = "CONCURRENT_LIMIT"
     FORBIDDEN = "FORBIDDEN"
     NOT_FOUND = "NOT_FOUND"
+    CONFLICT = "CONFLICT"
 
 
 DEFAULT_STATUS: dict[ErrorCode, int] = {
@@ -51,6 +52,7 @@ DEFAULT_STATUS: dict[ErrorCode, int] = {
     ErrorCode.CONCURRENT_LIMIT: 429,
     ErrorCode.FORBIDDEN: 403,
     ErrorCode.NOT_FOUND: 404,
+    ErrorCode.CONFLICT: 409,
 }
 
 
@@ -201,3 +203,10 @@ class Forbidden(GatewayError):
 class NotFound(GatewayError):
     def __init__(self, message: str) -> None:
         super().__init__(ErrorCode.NOT_FOUND, message)
+
+
+class Conflict(GatewayError):
+    """资源冲突或乐观锁版本过期（409）。"""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(ErrorCode.CONFLICT, message, details=details)

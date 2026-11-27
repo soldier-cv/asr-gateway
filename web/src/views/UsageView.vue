@@ -1,95 +1,225 @@
 <template>
-  <section>
-    <h2>
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5"></path><path d="M4 19h16"></path><path d="M8 16v-5"></path><path d="M12 16V8"></path><path d="M16 16v-8"></path></svg>
-      用量
-    </h2>
-    <p class="error-box" v-if="error">{{ error }}</p>
+  <div class="page-container">
+    <header class="page-header">
+      <div class="page-header-main">
+        <h1 class="page-title">用量报表</h1>
+        <p class="page-sub">按时间区间查看令牌/业务消耗点数，以及各厂商账号本月免费额度余量</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn-outlined" :disabled="loading" @click="refreshAll">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" />
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </header>
 
-    <div class="tabs" role="tablist">
-      <button type="button" role="tab" :aria-selected="tab === 'calls'" :class="{ active: tab === 'calls' }" @click="tab = 'calls'">调用用量</button>
-      <button type="button" role="tab" :aria-selected="tab === 'quota'" :class="{ active: tab === 'quota' }" @click="tab = 'quota'">厂商额度</button>
+    <div v-if="error" class="banner" data-tone="error">
+      <div class="banner-content"><span>{{ error }}</span></div>
     </div>
 
-    <!-- 调用用量：按时间区间 + 维度查看 -->
-    <div v-if="tab === 'calls'" class="usage-panel">
-      <div class="filters">
-        <label>时间区间
-          <AppSelect v-model="days" :options="dayOptions" @change="loadCalls" />
-        </label>
-        <label>统计维度
-          <AppSelect v-model="dimension" :options="dimensionOptions" @change="loadCalls" />
-        </label>
-        <label>令牌
-          <AppSelect v-model="tokenId" :options="tokenOptions" @change="loadCalls" />
-        </label>
-      </div>
-
-      <div class="summary-row">
-        <div class="summary-card"><span>区间内总调用</span><b>{{ report.total ?? '—' }}</b><small>{{ report.from }} 至 {{ report.to }}</small></div>
-        <div class="summary-card" v-for="cap in report.by_capability" :key="cap.key">
-          <span>{{ capabilityLabel(cap.key) }}</span><b>{{ cap.value }}</b><small>{{ cap.key }}</small>
-        </div>
-      </div>
-
-      <h3>每日趋势</h3>
-      <div v-if="report.total" class="trend">
-        <div class="trend-col" v-for="point in points" :key="point.date" :title="`${point.date}：${point.value} 次`">
-          <div class="trend-bar" :style="{ height: point.pct + '%' }"></div>
-        </div>
-      </div>
-      <div v-else class="empty">该时间区间内没有调用记录。</div>
-      <div class="trend-axis" v-if="report.total"><span>{{ report.from }}</span><span>{{ report.to }}</span></div>
-
-      <h3>明细（{{ dimension === 'token' ? '按令牌' : '按业务' }}）</h3>
-      <div class="scroll"><table>
-        <thead><tr><th>{{ dimension === 'token' ? '令牌' : '业务' }}</th><th>调用次数</th><th>占比</th></tr></thead>
-        <tbody>
-          <tr v-for="item in report.breakdown" :key="item.key">
-            <td>{{ item.label }}</td>
-            <td class="oc-num">{{ item.value }}</td>
-            <td>
-              <div class="share"><div class="bar"><span :style="{ width: Math.round(item.share * 100) + '%' }"></span></div><small>{{ Math.round(item.share * 100) }}%</small></div>
-            </td>
-          </tr>
-          <tr v-if="!(report.breakdown || []).length"><td colspan="3">暂无数据</td></tr>
-        </tbody>
-      </table></div>
+    <div class="m3-tabs" role="tablist" aria-label="用量视图切换">
+      <button
+        type="button"
+        role="tab"
+        class="m3-tab"
+        :class="{ active: tab === 'calls' }"
+        :aria-selected="tab === 'calls'"
+        @click="tab = 'calls'"
+      >
+        调用消耗（点数）
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="m3-tab"
+        :class="{ active: tab === 'quota' }"
+        :aria-selected="tab === 'quota'"
+        @click="tab = 'quota'"
+      >
+        厂商账号额度
+      </button>
     </div>
 
-    <!-- 厂商额度：一个厂商一张卡片，卡内按能力分多行 -->
-    <div v-else class="usage-panel">
-      <div class="quota-grid">
-        <div v-for="p in usage.providers" :key="p.name" class="quota-card">
-          <div class="quota-card-head">
-            <b>{{ p.name }}</b>
-            <span class="quota-card-type">{{ p.type }}</span>
-            <span class="badge" :data-tone="p.enabled ? 'success' : 'neutral'">{{ p.enabled ? '启用' : '停用' }}</span>
+    <!-- Tab 1：调用消耗报表 -->
+    <div v-if="tab === 'calls'" class="stack-16">
+      <section class="card">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <div class="segmented" role="group" aria-label="时间区间">
+              <button
+                v-for="opt in dayOptions"
+                :key="opt.value"
+                type="button"
+                class="segmented-btn"
+                :class="{ active: days === opt.value }"
+                @click="days = opt.value; loadCalls()"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div class="segmented" role="group" aria-label="统计维度">
+              <button
+                v-for="opt in dimensionOptions"
+                :key="opt.value"
+                type="button"
+                class="segmented-btn"
+                :class="{ active: dimension === opt.value }"
+                @click="dimension = opt.value; loadCalls()"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div style="width: 220px">
+              <AppSelect v-model="tokenId" :options="tokenOptions" @change="loadCalls" />
+            </div>
           </div>
-          <div class="quota-line" v-for="(q, biz) in p.quotas" :key="biz">
-            <div class="quota-line-top">
-              <span class="quota-biz">{{ capabilityLabel(biz) }} <small>{{ biz }}</small></span>
-              <span class="quota-figures">
-                <span>已用 <b>{{ q.used }}{{ unit(q.unit) }}</b></span>
-                <span>额度 <b>{{ q.unlimited ? '不限' : q.limit + unit(q.unit) }}</b></span>
-                <span>剩余 <b>{{ q.unlimited ? '不限' : q.remaining + unit(q.unit) }}</b></span>
+
+          <span class="field-hint num" style="margin: 0">
+            {{ report.from || '-' }} 至 {{ report.to || '-' }}
+          </span>
+        </div>
+
+        <div class="card-body">
+          <div class="grid-4" style="margin-bottom: 20px">
+            <div class="kpi-card">
+              <div class="kpi-top"><span>区间消耗总点数</span></div>
+              <div class="kpi-value tone-primary">{{ formatNumber(report.total ?? 0) }}</div>
+              <div class="kpi-meta"><span>实际识别 {{ formatNumber(report.call_count ?? 0) }} 次</span></div>
+            </div>
+            <div v-for="cap in capabilityCards" :key="cap.key" class="kpi-card">
+              <div class="kpi-top">
+                <span>{{ cap.label }}</span>
+                <span class="cap-chip">{{ cap.key }}</span>
+              </div>
+              <div class="kpi-value">{{ formatNumber(cap.value) }}</div>
+              <div class="kpi-meta"><span>{{ formatNumber(cap.calls) }} 次调用</span></div>
+            </div>
+          </div>
+
+          <h2 class="section-title" style="margin-bottom: 12px">每日点数消耗趋势</h2>
+          <TrendChart
+            v-if="report.total > 0"
+            :series="report.series || []"
+            :height="220"
+            aria-label="每日点数消耗趋势图"
+          />
+          <div v-else class="empty-state" style="padding: 32px 16px; border: 1px dashed var(--md-outline-variant); border-radius: var(--radius-sm)">
+            <h3>该时间区间内没有识别记录</h3>
+            <p>可切换更长的时间范围或检查调用方令牌筛选条件。</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">明细（{{ dimension === 'token' ? '按令牌' : '按业务' }}）</h2>
+          <span class="field-hint" style="margin: 0">按消耗点数降序排列</span>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="用量明细表">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>{{ dimension === 'token' ? '令牌名称' : '业务名称' }}</th>
+                <th class="col-num">调用次数</th>
+                <th class="col-num">消耗点数</th>
+                <th style="width: 240px">占比</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in report.breakdown || []" :key="item.key">
+                <td class="cell-primary">{{ item.label }}</td>
+                <td class="col-num">{{ formatNumber(item.calls ?? 0) }} 次</td>
+                <td class="col-num"><strong>{{ formatNumber(item.value) }}</strong></td>
+                <td>
+                  <div class="share-cell">
+                    <div class="progress-bar">
+                      <span :style="{ width: Math.round((item.share || 0) * 100) + '%' }" />
+                    </div>
+                    <span>{{ Math.round((item.share || 0) * 100) }}%</span>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!(report.breakdown || []).length">
+                <td colspan="4">
+                  <div class="empty-state" style="padding: 28px 16px">
+                    <p style="margin: 0">暂无明细数据</p>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab 2：厂商账号免费额度 -->
+    <div v-else class="stack-16">
+      <div class="banner" data-tone="info" style="margin-bottom: 0">
+        <div class="banner-content">
+          <span>
+            当前计费月 <strong class="num">{{ usage.billing_month || '-' }}</strong>，下一次自然月重置日
+            <strong class="num">{{ usage.reset_date || '-' }}</strong>（本地预占计量 + 远端高水位对账）。
+          </span>
+        </div>
+      </div>
+
+      <div v-if="(usage.providers || []).length" class="quota-grid">
+        <article v-for="p in usage.providers" :key="p.name" class="quota-card">
+          <div class="quota-card-head">
+            <div>
+              <strong class="cell-primary" style="font-size: 15px">{{ p.name }}</strong>
+              <span class="cell-sub">{{ providerTypeLabel(p.type) }} · 优先级 {{ p.priority }} · 权重 {{ p.weight }}</span>
+            </div>
+            <span class="badge" :data-tone="p.enabled ? 'success' : 'neutral'">{{ p.enabled ? '启用中' : '已停用' }}</span>
+          </div>
+
+          <div v-for="(q, biz) in p.quotas" :key="biz" class="quota-row-item">
+            <div class="quota-row-head">
+              <div>
+                <span class="cell-primary">{{ capabilityLabel(biz) }}</span>
+                <span class="cap-chip" style="margin-left: 6px">{{ biz }}</span>
+              </div>
+              <span class="num" style="font-size: 12.5px; color: var(--md-ink-secondary)">
+                已用 <strong style="color: var(--md-ink)">{{ formatNumber(q.used) }}{{ quotaUnitLabel(q.unit) }}</strong>
+                · 剩余 <strong style="color: var(--md-ink)">{{ q.unlimited ? '不限' : formatNumber(q.remaining) + quotaUnitLabel(q.unit) }}</strong>
               </span>
             </div>
-            <div class="bar" :class="barClass(q)"><span :style="{ width: barWidth(q) + '%' }"></span></div>
+            <div class="progress-bar" :class="barClass(q)">
+              <span :style="{ width: (q.unlimited ? 100 : barWidth(q)) + '%' }" />
+            </div>
+            <div style="display: flex; justify-content: space-between; margin-top: 5px; font-size: 12px; color: var(--md-ink-muted)" class="num">
+              <span>总额度：{{ q.unlimited ? '不限' : formatNumber(q.limit) + quotaUnitLabel(q.unit) }}</span>
+              <span v-if="q.inflight > 0" style="color: var(--md-warn)">预占中：{{ formatNumber(q.inflight) }}{{ quotaUnitLabel(q.unit) }}</span>
+              <span v-else>{{ q.unlimited ? '无限量兜底' : `已用 ${barWidth(q)}%` }}</span>
+            </div>
           </div>
-          <div v-if="!Object.keys(p.quotas || {}).length" class="quota-empty">无额度配置</div>
-        </div>
-        <div v-if="!usage.providers || !usage.providers.length" class="quota-empty">暂无账号</div>
+
+          <div v-if="!Object.keys(p.quotas || {}).length" class="field-hint">无额度配置</div>
+        </article>
       </div>
+
+      <section v-else class="card">
+        <div class="empty-state">
+          <h3>暂无提供商账号</h3>
+          <p>请先在提供商账号页面添加云厂商或本地自建账号。</p>
+          <RouterLink to="/providers" class="btn btn-filled btn-sm">前往提供商管理</RouterLink>
+        </div>
+      </section>
     </div>
-  </section>
+  </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { get } from '../api'
-import { capabilityLabel } from '../labels'
+import { CAPABILITIES, capabilityLabel, providerTypeLabel, quotaUnitLabel, formatNumber } from '../labels'
 import AppSelect from '../components/AppSelect.vue'
+import TrendChart from '../components/TrendChart.vue'
 
 const tab = ref('calls')
 const days = ref(30)
@@ -97,49 +227,75 @@ const dimension = ref('token')
 const tokenId = ref('')
 const report = ref({})
 const tokens = ref([])
-const usage = ref({})
+const usage = ref({ providers: [] })
 const error = ref('')
 const loading = ref(false)
 
-const dayOptions = [{ value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }, { value: 90, label: '近 90 天' }]
-const dimensionOptions = [{ value: 'token', label: '按令牌' }, { value: 'business', label: '按业务' }]
-const tokenOptions = computed(() => [{ value: '', label: '全部令牌' }].concat(
-  (tokens.value || []).map((t) => ({ value: t.id, label: `${t.name}（${t.business}）` }))
-))
+const dayOptions = [
+  { value: 7, label: '近 7 天' },
+  { value: 30, label: '近 30 天' },
+  { value: 90, label: '近 90 天' },
+]
+const dimensionOptions = [
+  { value: 'token', label: '按令牌' },
+  { value: 'business', label: '按业务' },
+]
 
-const maxValue = computed(() => Math.max(1, ...(report.value.series || []).map((p) => p.value)))
-const points = computed(() => (report.value.series || []).map((p) => ({
-  ...p,
-  pct: Math.max(2, Math.round((p.value / maxValue.value) * 100)),
-})))
+const tokenOptions = computed(() => [
+  { value: '', label: '全部令牌' },
+  ...(tokens.value || []).map((t) => ({ value: t.id, label: `${t.name}（${t.business}）` })),
+])
 
-function unit(u) { return u === 'count' ? '次' : '小时' }
+const capabilityCards = computed(() => {
+  const byKey = Object.fromEntries((report.value.by_capability || []).map((c) => [c.key, c]))
+  return CAPABILITIES.map((c) => ({
+    key: c.key,
+    label: c.label,
+    value: byKey[c.key] ? byKey[c.key].value : 0,
+    calls: byKey[c.key] ? byKey[c.key].calls : 0,
+  }))
+})
+
 function barWidth(q) {
   if (q.unlimited || q.limit == null || !q.limit) return 0
   return Math.max(0, Math.min(100, Math.round((q.used / q.limit) * 100)))
 }
-function barClass(q) { const p = barWidth(q); return p >= 100 ? 'full' : p >= 80 ? 'warn' : '' }
+
+function barClass(q) {
+  if (q.unlimited) return 'unlimited'
+  const p = barWidth(q)
+  return p >= 100 ? 'full' : p >= 80 ? 'warn' : ''
+}
 
 async function loadCalls() {
   loading.value = true
   error.value = ''
   try {
     const params = new URLSearchParams({ days: String(days.value), dimension: dimension.value })
-    if (tokenId.value) params.set('token_id', String(tokenId.value))
+    if (tokenId.value !== '') params.set('token_id', String(tokenId.value))
     report.value = await get(`/admin/api/usage/calls?${params}`)
-  } catch (err) { error.value = err.message }
-  finally { loading.value = false }
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    loading.value = false
+  }
 }
 
-onMounted(async () => {
+async function refreshAll() {
+  loading.value = true
+  error.value = ''
   try {
     const [tokenData, usageData] = await Promise.all([
       get('/admin/api/tokens?limit=500'),
-      get('/usage'),
+      get('/admin/api/usage'),
     ])
     tokens.value = tokenData.tokens || []
-    usage.value = usageData || {}
-  } catch (err) { error.value = err.message }
+    usage.value = usageData || { providers: [] }
+  } catch (err) {
+    error.value = err.message
+  }
   await loadCalls()
-})
+}
+
+onMounted(refreshAll)
 </script>

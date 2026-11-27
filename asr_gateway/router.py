@@ -32,7 +32,7 @@ from .errors import (
 )
 from .providers import ProviderRegistry
 from .providers.base import ASRProvider, TranscriptResult
-from .quota import QuotaManager, Remaining, quota_exceeded_message
+from .quota import QuotaManager, Remaining, quota_exceeded_message, quota_unit_label
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +152,7 @@ class Router:
             if primary_order and not primary_order[0][1].available:
                 spec, rem = primary_order[0]
                 quota = spec.quota_for(biz)
-                unit = "次" if quota and quota.unit == "count" else "小时"
+                unit = quota_unit_label(quota.unit if quota else None)
                 used = quota.from_base(rem.used_base) if quota else 0
                 limit = quota.from_base(rem.limit_base or 0) if quota else 0
                 raise QuotaExceeded(

@@ -133,13 +133,21 @@ async def asr_transcribe_file(
 
 @mcp.tool()
 async def asr_get_usage() -> dict[str, Any]:
-    """查看账号池里每个账号每个业务的免费额度已用/剩余/重置日期。"""
+    """查看账号池里每个账号每个业务的免费额度已用/剩余/重置日期（仅含当前令牌自身明细）。"""
     engine = get_engine()
     permit = None
     try:
-        # 只读能力：校验令牌有效/启用即可，不扣点、不计流水。
+        # 只读能力：走独立数据面令牌鉴权（不与管理面会话互通），不扣点、不计流水。
         permit = _authorize(engine, None)
-        return {"ok": True, **engine.service.usage_report()}
+        report = engine.service.usage_report()
+        token_id = getattr(permit, "token_id", None)
+        if token_id is not None:
+            view = engine.tokens.usage_view()
+            mine_tokens = [t for t in view.get("tokens", []) if t.get("id") == token_id]
+            mine_biz = {t.get("business") for t in mine_tokens}
+            report["tokens"] = mine_tokens
+            report["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine_biz]
+        return {"ok": True, **report}
     except GatewayError as exc:
         return _error_payload(exc)
     finally:

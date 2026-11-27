@@ -254,7 +254,9 @@ def test_two_tokens_same_business_do_not_share_quota(tmp_path, monkeypatch):
         blocked = assert_error(short_call(client, alpha["token"]), 429, str(ErrorCode.QUOTA_EXCEEDED))
         assert "剩余" in blocked["message"]
         assert short_call(client, beta["token"]).status_code == 200
-        view = client.get("/usage", cookies=admin_cookies(client)).json()
+        # 管理面全局报表走独立的 /admin/api/usage；数据面 /usage 不接受管理会话 Cookie（双平面严格不互通）
+        assert client.get("/usage", cookies=admin_cookies(client)).status_code == 401
+        view = client.get("/admin/api/usage", cookies=admin_cookies(client)).json()
         by_name = {item["name"]: item for item in view["tokens"]}
         assert by_name["alpha"]["used"] == 1
         assert by_name["alpha"]["remaining"] == 0
@@ -831,7 +833,7 @@ def test_first_time_setup_wizard(tmp_path, monkeypatch):
     with TestClient(app) as client:
         assert client.get("/health").json()["needs_setup"] is True
         assert client.get("/setup").status_code == 200
-        assert client.get("/auth-status").json() == {"authed": False, "username": None}
+        assert client.get("/auth-status").json() == {"authed": False, "username": None, "must_change": False}
 
         setup_token = (tmp_path / "setup_token").read_text(encoding="utf-8").strip()
         assert len(setup_token) >= 20
@@ -856,7 +858,7 @@ def test_first_time_setup_wizard(tmp_path, monkeypatch):
         assert "asr_admin_session" in resp.cookies
 
         # 向导直接下发会话，落地即可进管理面；此后不再 needs_setup
-        assert client.get("/auth-status").json() == {"authed": True, "username": "boss"}
+        assert client.get("/auth-status").json() == {"authed": True, "username": "boss", "must_change": False}
         assert client.get("/admin/api/me").json()["username"] == "boss"
         assert client.get("/health").json()["needs_setup"] is False
 

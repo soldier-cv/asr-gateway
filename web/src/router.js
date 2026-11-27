@@ -13,19 +13,19 @@ import AuditView from './views/AuditView.vue'
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/setup', name: 'setup', component: SetupView },
-    { path: '/login', name: 'login', component: LoginView },
+    { path: '/setup', name: 'setup', component: SetupView, meta: { title: '初始化管理员' } },
+    { path: '/login', name: 'login', component: LoginView, meta: { title: '登录' } },
     {
       path: '/',
       component: AppShell,
       children: [
         { path: '', redirect: '/dashboard' },
-        { path: 'dashboard', name: 'dashboard', component: DashboardView, meta: { title: '仪表' } },
-        { path: 'tokens', name: 'tokens', component: TokensView, meta: { title: '令牌' } },
+        { path: 'dashboard', name: 'dashboard', component: DashboardView, meta: { title: '仪表盘' } },
+        { path: 'tokens', name: 'tokens', component: TokensView, meta: { title: '调用令牌' } },
         // 不能叫 /usage：那是数据面 GET /usage 接口，直接访问会被 API 抢先匹配返回 JSON。
-        { path: 'usage-report', name: 'usage', component: UsageView, meta: { title: '用量' } },
-        { path: 'providers', name: 'providers', component: ProvidersView, meta: { title: '提供商' } },
-        { path: 'config', name: 'config', component: ConfigView, meta: { title: '配置面板' } },
+        { path: 'usage-report', name: 'usage', component: UsageView, meta: { title: '用量报表' } },
+        { path: 'providers', name: 'providers', component: ProvidersView, meta: { title: '提供商账号' } },
+        { path: 'config', name: 'config', component: ConfigView, meta: { title: '全局配置' } },
         { path: 'audit', name: 'audit', component: AuditView, meta: { title: '日志审计' } },
       ],
     },
@@ -39,4 +39,9 @@ router.beforeEach(async (to) => {
   if (!auth.needsSetup && !auth.authed && to.name !== 'login') return { name: 'login' }
   if (auth.authed && (to.name === 'login' || to.name === 'setup')) return { name: 'dashboard' }
   return true
+})
+
+router.afterEach((to) => {
+  const title = to.meta && to.meta.title
+  document.title = title ? `${title} - ASR 网关控制台` : 'ASR 网关控制台'
 })

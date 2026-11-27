@@ -518,12 +518,14 @@ class TokenService:
             else:
                 limit = int(bucket["limit"])
                 remaining = max(0.0, limit - float(bucket["used"]) - float(bucket["inflight"]))
+            used_val = float(bucket["used"])
+            used_display: int | float = int(used_val) if used_val.is_integer() else round(used_val, 2)
             businesses.append(
                 {
                     "business": name,
-                    "used": int(bucket["used"]),
+                    "used": used_display,
                     "limit": limit,
-                    "remaining": remaining,
+                    "remaining": None if remaining is None else (int(remaining) if float(remaining).is_integer() else round(remaining, 2)),
                     "unlimited": bool(bucket["unlimited"]),
                     "reset_date": reset,
                     "token_count": int(bucket["count"]),

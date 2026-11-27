@@ -238,19 +238,30 @@ class AdminService:
         if int(session["expires_at"]) <= int(time.time()):
             self.store.delete_session(token)
             return None
-        return {"username": session["username"], "token": token}
+        user = self.store.get_admin_user(session["username"])
+        if user is None:
+            self.store.delete_session(token)
+            return None
+        return {
+            "username": session["username"],
+            "token": token,
+            "must_change": bool(user["must_change"]),
+        }
 
     def logout(self, token: str | None) -> None:
         if token:
             self.store.delete_session(token)
 
-    def change_password(self, username: str, old: str, new: str) -> bool:
+    def change_password(
+        self, username: str, old: str, new: str, *, keep_session_token: str | None = None
+    ) -> bool:
         user = self.store.get_admin_user(username)
         if user is None or not verify_password(old, user["password_hash"]):
             return False
         if len(new) < 8:
             raise Unauthorized("新口令至少需要 8 个字符")
         self.store.upsert_admin_user(username, hash_password(new), must_change=False)
+        self.store.delete_user_sessions_except(username, keep_token=keep_session_token)
         return True
 
     # -- 管理接口 -----------------------------------------------------------

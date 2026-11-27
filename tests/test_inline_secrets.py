@@ -1,8 +1,4 @@
-"""提供商密钥内联配置：页面直填 SecretId/SecretKey/AppId，存库并原样回显。
-
-配置真相源统一在页面：secrets 是内联对象，db 层 JSON 序列化，
-resolve_secrets 识别对象；旧的 env / 文件路径引用继续兼容。
-"""
+"""提供商密钥内联配置：页面直填密钥落库、脱敏回显、留空保留原值，同时兼容 env/文件引用。"""
 
 from __future__ import annotations
 
@@ -20,6 +16,25 @@ def test_resolve_secrets_inline_mapping():
     assert resolve_secrets(inline, base_dir=Path("/tmp"), env={}) == inline
     # 空值被过滤
     assert resolve_secrets({"SECRET_ID": "AKID123", "SECRET_KEY": ""}, base_dir=Path("/tmp"), env={}) == {"SECRET_ID": "AKID123"}
+
+
+def test_resolve_secrets_env_respects_provider_type():
+    env = {
+        "TENCENT_SECRET_ID": "tc-id",
+        "TENCENT_SECRET_KEY": "tc-key",
+        "BAIDU_APP_ID": "105000001",
+        "BAIDU_API_KEY": "bd-ak",
+        "BAIDU_SECRET_KEY": "bd-sk",
+    }
+    assert resolve_secrets("env", base_dir=Path("/tmp"), env=env, provider_type="tencent") == {
+        "SECRET_ID": "tc-id",
+        "SECRET_KEY": "tc-key",
+    }
+    assert resolve_secrets("env", base_dir=Path("/tmp"), env=env, provider_type="baidu") == {
+        "APP_ID": "105000001",
+        "API_KEY": "bd-ak",
+        "SECRET_KEY": "bd-sk",
+    }
 
 
 def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -44,24 +59,41 @@ def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
 
-def test_inline_secrets_roundtrip_via_config_api(tmp_path, monkeypatch):
-    """PUT config 存内联密钥对象，GET config 原样回显；引擎据此能构造可用 provider。"""
+def test_inline_secrets_masked_on_read_and_preserved_on_blank_update(tmp_path, monkeypatch):
+    """内联密钥保存后，GET 响应不回传明文 SECRET_KEY；编辑留空 SECRET_KEY 时保留原值。"""
     app = _make_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         cookies = admin_cookies(client)
         cfg = client.get("/admin/api/config", cookies=cookies).json()
         settings = cfg["settings"]
         providers = cfg["providers"]
-        assert providers and "secrets" in providers[0]
+        assert providers and providers[0]["secrets_mode"] == "env"
+
         inline = {"SECRET_ID": "AKID-inline", "SECRET_KEY": "secret-inline", "APP_ID": "1300000000"}
         providers[0]["secrets"] = inline
         resp = client.put("/admin/api/config", cookies=cookies, json={"settings": settings, "providers": providers})
         assert resp.status_code == 200, resp.text
-        # 回显必须为内联对象，不是字符串引用
-        back = client.get("/admin/api/config", cookies=cookies).json()["providers"][0]["secrets"]
-        assert back == inline
-        # 引擎里的 spec 也解析出了密钥
+
+        # GET 回显：SECRET_KEY 必须脱敏为空，但标明已配置字段与 inline 模式
+        back_provider = client.get("/admin/api/config", cookies=cookies).json()["providers"][0]
+        assert back_provider["secrets_mode"] == "inline"
+        assert set(back_provider["secrets_configured"]) == {"SECRET_ID", "SECRET_KEY", "APP_ID"}
+        assert back_provider["secrets"]["SECRET_ID"] == "AKID-inline"
+        assert back_provider["secrets"]["APP_ID"] == "1300000000"
+        assert back_provider["secrets"]["SECRET_KEY"] == ""
+        assert "secret-inline" not in str(back_provider)
+
+        # 引擎内部已解析出真实密钥
         spec = client.app.state.engine.config.snapshot().find("tencent-acc1")
         assert spec is not None
         assert spec.secrets["SECRET_ID"] == "AKID-inline"
         assert spec.secrets["SECRET_KEY"] == "secret-inline"
+
+        # 仅修改 priority 并以脱敏后的 SECRET_KEY="" 提交：原有 SECRET_KEY 自动保留
+        back_provider["priority"] = 5
+        upd = client.put("/admin/api/providers/tencent-acc1", cookies=cookies, json=back_provider)
+        assert upd.status_code == 200, upd.text
+        spec2 = client.app.state.engine.config.snapshot().find("tencent-acc1")
+        assert spec2 is not None
+        assert spec2.priority == 5
+        assert spec2.secrets["SECRET_KEY"] == "secret-inline"

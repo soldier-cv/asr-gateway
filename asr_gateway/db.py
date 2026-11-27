@@ -738,6 +738,17 @@ class Store:
         with self._lock, self._session() as s:
             return int(s.execute(delete(AdminSession).where(AdminSession.expires_at <= now)).rowcount or 0)
 
+    def delete_user_sessions_except(self, username: str, keep_token: str | None = None) -> int:
+        """修改口令后吊销该管理员除当前会话外的全部其它会话。"""
+        from .orm import AdminSession
+
+        keep_key = self._session_key(keep_token) if keep_token else ""
+        stmt = delete(AdminSession).where(AdminSession.username == str(username))
+        if keep_key:
+            stmt = stmt.where(AdminSession.token != keep_key)
+        with self._lock, self._session() as s:
+            return int(s.execute(stmt).rowcount or 0)
+
     # -- 审计日志 + schema 版本 ---------------------------------------------
     def append_audit(
         self,
@@ -768,13 +779,14 @@ class Store:
         self,
         *,
         limit: int = 50,
+        offset: int = 0,
         actor: str | None = None,
         action: str | None = None,
         since: int | None = None,
     ) -> list[dict[str, Any]]:
         from .orm import AuditLog
 
-        stmt = select(AuditLog).order_by(AuditLog.id.desc()).limit(int(limit))
+        stmt = select(AuditLog).order_by(AuditLog.id.desc()).offset(max(0, int(offset))).limit(int(limit))
         if actor:
             stmt = stmt.where(AuditLog.actor == actor)
         if action:
@@ -796,6 +808,25 @@ class Store:
             }
             for r in rows
         ]
+
+    def count_audit(
+        self,
+        *,
+        actor: str | None = None,
+        action: str | None = None,
+        since: int | None = None,
+    ) -> int:
+        from .orm import AuditLog
+
+        stmt = select(func.count(AuditLog.id))
+        if actor:
+            stmt = stmt.where(AuditLog.actor == actor)
+        if action:
+            stmt = stmt.where(AuditLog.action == action)
+        if since is not None:
+            stmt = stmt.where(AuditLog.created_at >= int(since))
+        with self._session() as s:
+            return int(s.execute(stmt).scalar_one() or 0)
 
     def purge_audit(self, *, before: int) -> int:
         """清理指定时间之前的审计日志，返回删除条数（日志保留策略核心）。"""

@@ -1,20 +1,73 @@
 <template>
-  <div class="auth-wrap">
+  <div class="auth-page">
     <section class="auth-card">
-      <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19c7 1 14-4 14-14C10 5 4 10 5 19z"></path><path d="M5 19c3-5 7-8 11-10"></path></svg></span>
-      <h2>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>
-        管理员登录
-      </h2>
-      <p class="note">使用初始化时设置的管理员账号登录。</p>
-      <p v-if="error" class="error-box">{{ error }}</p>
-      <form @submit.prevent="submit">
-        <label for="lg-user">用户名</label>
-        <input id="lg-user" v-model="username" type="text" autocomplete="username" required>
-        <label for="lg-pass" style="margin-top:10px">口令</label>
-        <input id="lg-pass" v-model="password" type="password" autocomplete="current-password" required>
-        <div class="actions">
-          <button class="primary" type="submit" :disabled="busy">登录</button>
+      <div class="auth-brand">
+        <span class="brand-badge">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z" />
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+            <path d="M12 19v3" />
+          </svg>
+        </span>
+        <span class="brand-name">ASR 网关控制台</span>
+      </div>
+
+      <h1 class="auth-title">管理员登录</h1>
+      <p class="auth-sub">使用管理员账号进入控制台。数据面 API Key 无法登录管理界面。</p>
+
+      <div v-if="error" class="banner" data-tone="error">
+        <div class="banner-content">
+          <svg class="banner-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M15 9l-6 6M9 9l6 6" />
+          </svg>
+          <span>{{ error }}</span>
+        </div>
+      </div>
+
+      <form class="auth-form" @submit.prevent="submit">
+        <div class="field">
+          <label class="field-label" for="lg-user">用户名</label>
+          <input
+            id="lg-user"
+            v-model="username"
+            type="text"
+            autocomplete="username"
+            placeholder="请输入管理员用户名"
+            autofocus
+            required
+          >
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="lg-pass">口令</label>
+          <div class="input-wrap">
+            <input
+              id="lg-pass"
+              v-model="password"
+              :type="showPwd ? 'text' : 'password'"
+              autocomplete="current-password"
+              placeholder="请输入口令"
+              required
+            >
+            <button
+              type="button"
+              class="btn-icon input-suffix-btn"
+              :aria-label="showPwd ? '隐藏口令' : '显示口令'"
+              @click="showPwd = !showPwd"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="auth-actions">
+          <button class="btn btn-filled" type="submit" :disabled="busy">
+            {{ busy ? '登录中…' : '登录' }}
+          </button>
         </div>
       </form>
     </section>
@@ -29,6 +82,7 @@ import { auth, refreshAuth } from '../auth'
 
 const username = ref('')
 const password = ref('')
+const showPwd = ref(false)
 const error = ref('')
 const busy = ref(false)
 const router = useRouter()
@@ -37,11 +91,12 @@ async function submit() {
   error.value = ''
   busy.value = true
   try {
-    const result = await post('/admin/api/login',
+    const result = await post(
+      '/admin/api/login',
       { username: username.value.trim(), password: password.value },
-      { keepSessionOn401: true })  // 口令错误返回 401，属于凭证校验失败，不触发会话跳转
+      { keepSessionOn401: true }
+    )
     await refreshAuth()
-    // 后端在管理员用生成的初始口令登录时返回 must_change=true，交由 AppShell 强制改密。
     auth.mustChange = !!(result && result.must_change)
     router.push('/dashboard')
   } catch (err) {

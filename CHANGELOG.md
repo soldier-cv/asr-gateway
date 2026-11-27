@@ -4,6 +4,24 @@
 
 ## Unreleased
 
+## v0.6.0 - 2026-11-27
+
+### Changed
+- **BREAKING｜数据面与管理面认证彻底不互通**：`GET /usage` 仅认数据面调用方令牌（`X-API-Key` / `Bearer`），不再接受管理员会话 Cookie；管理控制台全局用量迁至独立的 `GET /admin/api/usage`；`GET /admin/api/me` 与全部管理接口统一走 `require_admin`（数据面令牌一律 403）；MCP `asr_get_usage` 按调用令牌收敛自身明细。
+- **Web 控制台按 Google Material Design 3 / Cloud Console 规范全面重构**：全宽固定顶栏 + 可折叠分组图标侧栏 + `#F8F9FA` 画布层级 + 14px 桌面控制台排版 + 统一按钮体系；重构全部 8 个页面（仪表盘、调用令牌、用量报表、提供商账号、全局配置、日志审计、登录与首启向导），引入原生 `<dialog>` 模态框/右侧抽屉、`<Teleport>` 浮层下拉、SVG 趋势图与 Snackbar 通知栈。
+- **密钥回显安全加固**：`GET /admin/api/config` 对内联 `SECRET_KEY` 脱敏不再明文回传，编辑留空自动保留原密钥，并支持在页面切换「页面直填」与「环境变量/文件引用」。
+- **CSP 与会话安全收紧**：收紧 `script-src 'self'`（移除 `'unsafe-inline'`）；支持 `ASR_COOKIE_SECURE` 环境变量；`/auth-status` 持久化返回 `must_change` 防止刷新绕过强制改密；修改口令时自动注销同账号其它会话。
+
+### Added
+- 管理面细粒度配置与账号接口：`PATCH /admin/api/settings`（带 `expected_version` 409 乐观锁）、`POST/PUT/PATCH/DELETE /admin/api/providers`、`POST /admin/api/config/reload`；`GET /admin/api/audit` 支持 `offset` 与 `total` 服务端分页；`GET /admin/api/usage/calls` 同时返回消耗点数与实际调用次数。
+
+### Fixed
+- 修复 `BaiduProvider` / `LocalProvider` 热重载时调用 `AsyncClient.close()` 抛出 `AttributeError` 的崩溃问题。
+- 修复 `LocalProvider.probe()` 走基类校验永远返回失败的问题，升级为真实 `/health` 连通性探测；补充腾讯云实时流 `APP_ID` 自检。
+- 修复配置面板修改每日远端对账开关/周期不热生效的问题（新增 `Reconciler.resync` 动态启停与周期更新）。
+- 修复 `resolve_secrets("env")` 硬编码 `TENCENT` 前缀导致百度无法用 `secrets: env` 读取 `BAIDU_*` 的问题；拦截 `baidu`/`local` 误配 `file` 能力，并将百度非数字 `APP_ID` 异常包装为 `CONFIG_ERROR`。
+- 修复配额 `second` 单位错显示为「小时」及业务汇总截断小数点数的问题。
+
 ## v0.5.0 - 2026-11-23
 
 ### Added

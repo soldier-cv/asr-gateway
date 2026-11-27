@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import time
 from contextlib import asynccontextmanager
@@ -73,8 +74,8 @@ def _usage_payload(engine: Engine, *, token_id: int | None = None) -> dict[str, 
 def _calls_report(engine: Engine, *, days: int, dimension: str, token_id: int | None) -> dict[str, Any]:
     """管理面调用用量报表：按时间区间 + 维度聚合 token_usage 流水。
 
-    只从 token_usage 取数（成功调用次数），与厂商额度（usage_records，count/second 混合单位）
-    分开呈现，避免把两种口径混在一张表里。日期按服务端本地时区分桶，逐日补零。
+    同时返回消耗点数（total / value）与实际调用次数（call_count / calls），
+    方便控制台准确区分「点数」与「次数」两类指标。日期按服务端本地时区分桶，逐日补零。
     """
     end = date.today()
     start = end - timedelta(days=days - 1)
@@ -82,24 +83,30 @@ def _calls_report(engine: Engine, *, days: int, dimension: str, token_id: int | 
     until = int(datetime.combine(end + timedelta(days=1), dtime.min).timestamp())
     rows = engine.store.token_usage_rows(since=since, until=until, token_id=token_id)
 
-    series = { (start + timedelta(days=i)).isoformat(): 0.0 for i in range(days) }
+    series = {(start + timedelta(days=i)).isoformat(): 0.0 for i in range(days)}
+    series_calls = {(start + timedelta(days=i)).isoformat(): 0 for i in range(days)}
     groups: dict[str, dict[str, Any]] = {}
     caps: dict[str, float] = {}
+    cap_calls: dict[str, int] = {}
     for row in rows:
         day = datetime.fromtimestamp(row["created_at"]).date().isoformat()
         if day in series:
             series[day] += row["amount"]
+            series_calls[day] += 1
         key = row["business"] if dimension == "business" else str(row["token_id"])
         label = row["business"] if dimension == "business" else row["token_name"]
-        bucket = groups.setdefault(key, {"key": key, "label": label, "value": 0.0})
+        bucket = groups.setdefault(key, {"key": key, "label": label, "value": 0.0, "calls": 0})
         bucket["value"] += row["amount"]
+        bucket["calls"] += 1
         cap = row["capability"]
         caps[cap] = caps.get(cap, 0.0) + row["amount"]
+        cap_calls[cap] = cap_calls.get(cap, 0) + 1
 
     def _num(value: float) -> int | float:
         return int(value) if float(value).is_integer() else round(value, 2)
 
     total = sum(series.values())
+    call_count = sum(series_calls.values())
     breakdown = sorted(groups.values(), key=lambda item: (-item["value"], item["label"]))
     for item in breakdown:
         item["share"] = round(item["value"] / total, 4) if total else 0.0
@@ -110,10 +117,15 @@ def _calls_report(engine: Engine, *, days: int, dimension: str, token_id: int | 
         "days": days,
         "dimension": dimension,
         "total": _num(total),
-        "series": [{"date": day, "value": _num(value)} for day, value in series.items()],
+        "call_count": call_count,
+        "series": [
+            {"date": day, "value": _num(value), "calls": series_calls[day]}
+            for day, value in series.items()
+        ],
         "breakdown": breakdown,
         "by_capability": [
-            {"key": key, "value": _num(value)} for key, value in sorted(caps.items(), key=lambda kv: -kv[1])
+            {"key": key, "value": _num(value), "calls": cap_calls.get(key, 0)}
+            for key, value in sorted(caps.items(), key=lambda kv: -kv[1])
         ],
     }
 
@@ -128,6 +140,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = Engine(config_path=config_path, db_path=db_path, admin_token_path=admin_token_path)
+        engine._reconciler_allowed = bool(start_reconciler)
         app.state.engine = engine
         set_engine(engine)
         settings = engine.snapshot().settings
@@ -198,15 +211,13 @@ def create_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
-        # 控制台是单文件页面：内联 <style>、内联 style=... 属性与内联 <script>
-        # 都随 HTML 一起下发。若 script-src/style-src 不显式放行 inline，它们会
-        # 回落到 default-src 'self' 而被浏览器拦截，页面将失去样式且脚本不执行。
-        # 页面里所有动态内容都经过 JS 的 esc() 转义，放行 inline 不会引入 XSS。
+        # 前端已全面切换为 Vite 构建产物，script-src 收紧为 'self'（禁止内联脚本）；
+        # style-src 保留 'unsafe-inline' 供 Vue 运行时动态 :style 绑定使用。
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
             "img-src 'self' data:; "
             "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
         )
@@ -272,12 +283,8 @@ def create_app(
         authorization: str | None,
         x_api_key: str | None,
         session_token: str | None,
-    ) -> str | None:
-        """管理面判定：只认服务端会话 Cookie。数据面凭证一律拒绝。
-
-        返回会话用户名供审计日志归责；未认证返回 None。静态管理令牌已彻底移除，
-        不存在任何可绕开登录的管理凭证。
-        """
+    ) -> dict[str, Any] | None:
+        """管理面判定：只认服务端会话 Cookie。数据面凭证一律拒绝（403）。"""
         # 数据面凭证出现在管理请求里 = 明确越权，403
         if engine.is_agent_credential(x_api_key):
             raise Forbidden("agent 令牌不能访问管理接口")
@@ -286,7 +293,7 @@ def create_app(
             raise Forbidden("agent 令牌不能访问管理接口")
         session = engine.admins.validate_session(session_token) if session_token else None
         if session:
-            return session["username"]
+            return session
         return None
 
     async def require_admin(
@@ -295,14 +302,17 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
         session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> Engine:
-        """管理面：会话 Cookie 或兼容管理令牌；数据面凭证一律 403，未认证 401。"""
+        """管理面：仅认管理员会话 Cookie；数据面凭证一律 403，未认证 401。"""
         engine = _engine(request)
-        actor = await _admin_authenticated(engine, request, authorization, x_api_key, session_token)
-        if actor is None:
-            raise Unauthorized("缺少或无效的管理令牌（请求头 Authorization: Bearer）")
-        # 审计日志据此记录真实操作者；缺省仍由 _audit 回退到 system。
-        request.state.admin_username = actor
+        session = await _admin_authenticated(engine, request, authorization, x_api_key, session_token)
+        if session is None:
+            raise Unauthorized("缺少或无效的管理令牌（请先登录管理控制台）")
+        request.state.admin_username = session["username"]
+        request.state.admin_must_change = bool(session.get("must_change", False))
         return engine
+
+    def _cookie_secure() -> bool:
+        return os.environ.get("ASR_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
 
     # ------------------------------------------------------------------ #
     # 错误处理
@@ -342,14 +352,13 @@ def create_app(
         request: Request,
         x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
         authorization: str | None = Header(default=None),
-        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> dict[str, Any]:
+        """数据面用量查询：仅认调用方令牌（X-API-Key / Bearer），绝不接受管理会话 Cookie。
+
+        管理控制台查询全局用量请走独立的 ``GET /admin/api/usage``，数据面与管理面认证彻底不互通。
+        """
         engine = _engine(request)
         bearer = parse_bearer(authorization)
-        # 1) 管理面：仅会话 Cookie（无 X-API-Key 时）
-        if not x_api_key and session_token and engine.admins.validate_session(session_token):
-            return _usage_payload(engine)
-        # 2) 数据面：X-API-Key 或 Bearer 当作调用方令牌，只看自己的明细
         raw_key = x_api_key or bearer
         permit = engine.authorize_call(raw_key, None)
         try:
@@ -432,7 +441,11 @@ def create_app(
             await websocket.close(code=1011)
             return
         engine.refresh_config()
-        api_key = websocket.headers.get(API_KEY_HEADER) or websocket.query_params.get("api_key")
+        api_key = (
+            websocket.headers.get(API_KEY_HEADER)
+            or parse_bearer(websocket.headers.get("authorization"))
+            or websocket.query_params.get("api_key")
+        )
         # 缺 key 或库里根本没有这把令牌：立刻拒绝，不等 start 帧（保持既有客户端契约）。
         # 令牌在库但 scope / 额度 / 并发不通过：等 start 帧读完再拒绝，且不把音频转给厂商。
         if not api_key or not engine.credential_exists(api_key):
@@ -462,7 +475,11 @@ def create_app(
     @app.get("/auth-status", include_in_schema=False)
     async def auth_status(request: Request, engine: Engine = Depends(_engine)) -> dict[str, Any]:
         session = engine.admins.validate_session(request.cookies.get(SESSION_COOKIE))
-        return {"authed": bool(session), "username": session["username"] if session else None}
+        return {
+            "authed": bool(session),
+            "username": session["username"] if session else None,
+            "must_change": bool(session["must_change"]) if session else False,
+        }
 
     # ------------------------------------------------------------------ #
     # 首次初始化（公开）：仅当库里还没有管理员时可用，由用户自己设置管理员。
@@ -493,8 +510,9 @@ def create_app(
         resp.set_cookie(
             SESSION_COOKIE,
             session["token"],
-            max_age=int(session["expires_at"]) - int(__import__("time").time()),
+            max_age=int(session["expires_at"]) - int(time.time()),
             httponly=True,
+            secure=_cookie_secure(),
             samesite="lax",
             path="/",
         )
@@ -535,8 +553,9 @@ def create_app(
         resp.set_cookie(
             SESSION_COOKIE,
             session["token"],
-            max_age=int(session["expires_at"]) - int(__import__("time").time()),
+            max_age=int(session["expires_at"]) - int(time.time()),
             httponly=True,
+            secure=_cookie_secure(),
             samesite="lax",
             path="/",
         )
@@ -557,21 +576,19 @@ def create_app(
     @app.get("/admin/api/me")
     async def admin_me(
         request: Request,
-        engine: Engine = Depends(_engine),
-        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+        engine: Engine = Depends(require_admin),
     ) -> dict[str, Any]:
-        session = engine.admins.validate_session(session_token)
-        if session is None:
-            raise Unauthorized("未登录或会话已过期")
-        return {"username": session["username"]}
+        return {
+            "username": getattr(request.state, "admin_username", ""),
+            "must_change": bool(getattr(request.state, "admin_must_change", False)),
+        }
 
     @app.post("/admin/api/password")
     async def admin_change_password(
         request: Request,
         engine: Engine = Depends(require_admin),
+        session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     ) -> dict[str, Any]:
-        # require_admin 已把会话用户名写入 state；仅静态管理令牌时主体是 admin-token，
-        # 没有对应的管理员账号，change_password 会返回 False（401）。
         username = getattr(request.state, "admin_username", "") or ""
         try:
             body = await request.json()
@@ -579,7 +596,7 @@ def create_app(
             raise BadRequest("请求体不是合法 JSON") from exc
         old = str(body.get("old_password", ""))
         new = str(body.get("new_password", ""))
-        if not engine.admins.change_password(username, old, new):
+        if not engine.admins.change_password(username, old, new, keep_session_token=session_token):
             _audit(request, engine, "password.change", outcome="denied", actor=username or "unknown")
             raise Unauthorized("原口令错误")
         _audit(request, engine, "password.change", actor=username)
@@ -636,7 +653,7 @@ def create_app(
         return {"id": token_id, "revoked": True}
 
     # ------------------------------------------------------------------ #
-    # 管理面：配置面板（供应商 + 全局设置，落库、热生效）
+    # 管理面：配置面板（整体保存 + 细粒度 settings / providers CRUD）
     # ------------------------------------------------------------------ #
     @app.get("/admin/api/config")
     async def get_config(engine: Engine = Depends(require_admin)) -> dict[str, Any]:
@@ -654,12 +671,108 @@ def create_app(
         providers = body.get("providers")
         if not isinstance(settings, dict) or not isinstance(providers, list):
             raise BadRequest("必须提供 settings（对象）与 providers（数组）")
-        result = engine.update_config(settings, providers)
+        expected_version = body.get("expected_version")
+        result = engine.update_config(settings, providers, expected_version=expected_version)
         _audit(
             request, engine, "config.save",
             detail={"providers": len(providers), "policy": settings.get("on_quota_exhausted")},
         )
         return result
+
+    @app.patch("/admin/api/settings")
+    async def patch_settings(request: Request, engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        expected_version = body.get("expected_version")
+        settings_patch = body.get("settings") if isinstance(body.get("settings"), dict) else {
+            k: v for k, v in body.items() if k != "expected_version"
+        }
+        if not settings_patch:
+            raise BadRequest("缺少要更新的配置项")
+        result = engine.update_settings(settings_patch, expected_version=expected_version)
+        _audit(
+            request, engine, "settings.save",
+            detail={"keys": sorted(settings_patch.keys())},
+        )
+        return result
+
+    @app.post("/admin/api/providers")
+    async def create_provider(request: Request, engine: Engine = Depends(require_admin)) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        result = engine.create_provider(body)
+        _audit(
+            request, engine, "provider.create",
+            target=str(body.get("name", "")),
+            detail={"type": body.get("type"), "capabilities": body.get("capabilities")},
+        )
+        return JSONResponse(result, status_code=201)
+
+    @app.put("/admin/api/providers/{name}")
+    async def update_provider(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        result = engine.update_provider(name, body)
+        _audit(
+            request, engine, "provider.update",
+            target=str(body.get("name", name)),
+            detail={"original_name": name, "type": body.get("type"), "enabled": body.get("enabled")},
+        )
+        return result
+
+    @app.patch("/admin/api/providers/{name}/enabled")
+    async def toggle_provider(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("请求体不是合法 JSON") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise BadRequest("必须提供布尔字段 enabled")
+        result = engine.toggle_provider(name, body["enabled"])
+        _audit(
+            request, engine, "provider.toggle",
+            target=name,
+            detail={"enabled": body["enabled"]},
+        )
+        return result
+
+    @app.delete("/admin/api/providers/{name}")
+    async def delete_provider(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        result = engine.delete_provider(name)
+        _audit(request, engine, "provider.delete", target=name)
+        return result
+
+    @app.post("/admin/api/config/reload")
+    async def reload_config(request: Request, engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+        result = engine.reload_config()
+        _audit(
+            request, engine, "config.reload",
+            detail={"revision": result.get("revision"), "reloaded": result.get("reloaded")},
+        )
+        return result
+
+    @app.get("/admin/api/usage")
+    async def admin_usage(engine: Engine = Depends(require_admin)) -> dict[str, Any]:
+        """管理面全局用量与账号池额度报表（仅限管理员会话，与数据面 /usage 完全隔离）。"""
+        return _usage_payload(engine)
 
     @app.get("/admin/api/usage/calls")
     async def admin_usage_calls(
@@ -697,22 +810,25 @@ def create_app(
         return result
 
     # ------------------------------------------------------------------ #
-    # 管理面：日志审计（查询 + 清理策略）
+    # 管理面：日志审计（查询 + 分页 + 清理策略）
     # ------------------------------------------------------------------ #
     @app.get("/admin/api/audit")
     async def get_audit(
         request: Request,
         engine: Engine = Depends(require_admin),
         limit: int = 50,
+        offset: int = 0,
         actor: str | None = None,
         action: str | None = None,
         since: int | None = None,
     ) -> dict[str, Any]:
-        return {
-            "items": engine.store.query_audit(
-                limit=min(max(limit, 1), 500), actor=actor, action=action, since=since
-            )
-        }
+        safe_limit = min(max(limit, 1), 500)
+        safe_offset = max(offset, 0)
+        items = engine.store.query_audit(
+            limit=safe_limit, offset=safe_offset, actor=actor, action=action, since=since
+        )
+        total = engine.store.count_audit(actor=actor, action=action, since=since)
+        return {"items": items, "total": total, "limit": safe_limit, "offset": safe_offset}
 
     @app.delete("/admin/api/audit")
     async def purge_audit(

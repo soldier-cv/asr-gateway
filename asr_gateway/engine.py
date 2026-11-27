@@ -23,6 +23,55 @@ from .tokens import Permit, TokenService
 logger = logging.getLogger(__name__)
 
 ENV_API_KEY = "ASR_GATEWAY_API_KEY"
+_SENSITIVE_SECRET_KEYS = frozenset({"SECRET_KEY"})
+
+
+def _sanitize_provider_for_admin(raw: dict[str, Any]) -> dict[str, Any]:
+    """返回给管理端页面回显的账号视图：掩码敏感密钥，同时标注模式与已配置字段。"""
+    secrets = raw.get("secrets")
+    if isinstance(secrets, dict):
+        mode = "inline"
+        configured = sorted(k for k, v in secrets.items() if str(v or "").strip())
+        sanitized: Any = {
+            k: ("" if k in _SENSITIVE_SECRET_KEYS else v)
+            for k, v in secrets.items()
+        }
+    elif isinstance(secrets, str) and secrets.strip():
+        text = secrets.strip()
+        mode = "env" if (text == "env" or text.startswith("env:")) else "file"
+        configured = []
+        sanitized = text
+    else:
+        mode = "none"
+        configured = []
+        sanitized = None
+    out = dict(raw)
+    out["secrets"] = sanitized
+    out["secrets_mode"] = mode
+    out["secrets_configured"] = configured
+    return out
+
+
+def _merge_provider_secrets(
+    incoming: dict[str, Any],
+    existing: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """保存账号前清理视图字段并保留未修改的内联敏感密钥，避免编辑时误清空。"""
+    cleaned = {k: v for k, v in incoming.items() if k not in ("secrets_mode", "secrets_configured")}
+    if existing is None:
+        return cleaned
+    old_secrets = existing.get("secrets")
+    if "secrets" not in cleaned:
+        cleaned["secrets"] = old_secrets
+        return cleaned
+    new_secrets = cleaned.get("secrets")
+    if isinstance(new_secrets, dict) and isinstance(old_secrets, dict):
+        merged = dict(new_secrets)
+        for key in _SENSITIVE_SECRET_KEYS:
+            if not str(merged.get(key) or "").strip() and str(old_secrets.get(key) or "").strip():
+                merged[key] = old_secrets[key]
+        cleaned["secrets"] = merged
+    return cleaned
 
 
 class Engine:
@@ -72,6 +121,7 @@ class Engine:
         self.router = Router(self.config, self.quota, self.registry)
         self.service = ASRService(self.config, self.quota, self.router)
         self.reconciler = Reconciler(self.config, self.quota, self.registry)
+        self._reconciler_allowed = False
         self._bootstrap_env_api_key()
 
     # ------------------------------------------------------------------ #
@@ -122,11 +172,13 @@ class Engine:
     # 配置热重载
     # ------------------------------------------------------------------ #
     def refresh_config(self, *, force: bool = False) -> bool:
-        """检查 providers.yaml 是否变化；变化则重载并让账号池实例对齐。"""
+        """检查 providers.yaml 或库版本是否变化；变化则重载并同步适配器与对账任务。"""
         reloaded = self.config.maybe_reload(force=force)
         if reloaded:
             pool = self.config.snapshot()
             self.registry.sync(list(pool.providers), pool.settings)
+            if self._reconciler_allowed:
+                self.reconciler.resync(pool.settings)
             logger.info("配置热重载完成：providers=%s", [p.name for p in pool.providers])
         return reloaded
 
@@ -147,24 +199,127 @@ class Engine:
     # 配置管理（页面）
     # ------------------------------------------------------------------ #
     def get_config(self) -> dict[str, Any]:
-        """返回当前配置的原始 dict（settings + providers），供配置面板回显。"""
-        from .config import pool_to_raw
-
+        """返回当前配置的脱敏视图（settings + providers），供配置面板回显。"""
         settings_raw, providers_raw = self.config.raw_config()
         return {
             "settings": settings_raw,
-            "providers": providers_raw,
+            "providers": [_sanitize_provider_for_admin(p) for p in providers_raw],
             "revision": self.config.snapshot().revision,
             "config_version": self.store.config_version(),
-            "source": str(self.config.path),
+            "config_source": self.store.config_source(),
+            "source": self.config.path.name,
         }
 
-    def update_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> dict[str, Any]:
-        """页面保存配置：校验 → 落库 → 立即重建适配器生效。"""
+    def _check_expected_version(self, expected_version: int | None) -> None:
+        if expected_version is None:
+            return
+        from .errors import Conflict
+
+        current = self.store.config_version()
+        if int(expected_version) != current:
+            raise Conflict(
+                f"配置已被其他会话更新（当前版本 {current}，提交版本 {expected_version}），请刷新后重试",
+                details={"current_version": current, "expected_version": int(expected_version)},
+            )
+
+    def _apply_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> dict[str, Any]:
         pool = self.config.save_raw_config(settings, providers)
         self.registry.sync(list(pool.providers), pool.settings)
+        if self._reconciler_allowed:
+            self.reconciler.resync(pool.settings)
         self.config.last_error = None
         return self.get_config()
+
+    def update_config(
+        self,
+        settings: dict[str, Any],
+        providers: list[dict[str, Any]],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """整体保存配置：乐观锁校验 → 保留未修改密钥 → 校验落库 → 立即生效。"""
+        self._check_expected_version(expected_version)
+        _, existing_list = self.config.raw_config()
+        existing_map = {str(p.get("name", "")): p for p in existing_list}
+        merged_providers = [
+            _merge_provider_secrets(p, existing_map.get(str(p.get("name", ""))))
+            for p in providers
+        ]
+        return self._apply_config(settings, merged_providers)
+
+    def update_settings(
+        self, settings_patch: dict[str, Any], *, expected_version: int | None = None
+    ) -> dict[str, Any]:
+        """仅更新全局设置，不动厂商账号池，彻底隔离两张页面的并发修改。"""
+        self._check_expected_version(expected_version)
+        current_settings, current_providers = self.config.raw_config()
+        merged_settings = dict(current_settings)
+        for key, value in settings_patch.items():
+            if key in ("reconcile", "token_billing", "on_quota_exhausted_by_biz") and isinstance(value, dict):
+                base_sub = dict(merged_settings.get(key) or {})
+                base_sub.update(value)
+                merged_settings[key] = base_sub
+            else:
+                merged_settings[key] = value
+        return self._apply_config(merged_settings, current_providers)
+
+    def create_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
+        """新增单个厂商账号，不覆盖其他账号与全局设置。"""
+        from .errors import Conflict
+
+        current_settings, current_providers = self.config.raw_config()
+        name = str(provider.get("name", "")).strip()
+        if any(str(p.get("name", "")) == name for p in current_providers):
+            raise Conflict(f"账号名称 {name!r} 已存在")
+        next_providers = list(current_providers) + [_merge_provider_secrets(provider, None)]
+        return self._apply_config(current_settings, next_providers)
+
+    def update_provider(self, original_name: str, provider: dict[str, Any]) -> dict[str, Any]:
+        """更新单个厂商账号（支持重命名，自动保留未改动的内联敏感密钥）。"""
+        from .errors import Conflict, NotFound
+
+        current_settings, current_providers = self.config.raw_config()
+        idx = next((i for i, p in enumerate(current_providers) if str(p.get("name", "")) == original_name), None)
+        if idx is None:
+            raise NotFound(f"账号 {original_name} 不存在")
+        new_name = str(provider.get("name", "")).strip()
+        if new_name != original_name and any(str(p.get("name", "")) == new_name for p in current_providers):
+            raise Conflict(f"账号名称 {new_name!r} 已存在")
+        existing = current_providers[idx]
+        next_providers = list(current_providers)
+        next_providers[idx] = _merge_provider_secrets(provider, existing)
+        return self._apply_config(current_settings, next_providers)
+
+    def toggle_provider(self, name: str, enabled: bool) -> dict[str, Any]:
+        """启停单个厂商账号。"""
+        from .errors import NotFound
+
+        current_settings, current_providers = self.config.raw_config()
+        idx = next((i for i, p in enumerate(current_providers) if str(p.get("name", "")) == name), None)
+        if idx is None:
+            raise NotFound(f"账号 {name} 不存在")
+        next_providers = list(current_providers)
+        updated = dict(next_providers[idx])
+        updated["enabled"] = bool(enabled)
+        next_providers[idx] = updated
+        return self._apply_config(current_settings, next_providers)
+
+    def delete_provider(self, name: str) -> dict[str, Any]:
+        """删除单个厂商账号。"""
+        from .errors import NotFound
+
+        current_settings, current_providers = self.config.raw_config()
+        next_providers = [p for p in current_providers if str(p.get("name", "")) != name]
+        if len(next_providers) == len(current_providers):
+            raise NotFound(f"账号 {name} 不存在")
+        return self._apply_config(current_settings, next_providers)
+
+    def reload_config(self) -> dict[str, Any]:
+        """显式触发一次配置重载并返回最新快照。"""
+        reloaded = self.refresh_config(force=True)
+        cfg = self.get_config()
+        cfg["reloaded"] = reloaded
+        return cfg
 
     async def probe_provider(self, name: str) -> dict[str, Any]:
         """账号池一键测活：找到 spec → 取适配器 → probe（非计费）。"""

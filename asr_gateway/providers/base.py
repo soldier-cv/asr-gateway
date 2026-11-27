@@ -229,7 +229,11 @@ class ASRProvider(ABC):
 
         required = REQUIRED_SECRETS.get(self.provider_type, ())
         missing = [k for k in required if not self.spec.secrets.get(k)]
-        ok = bool(required) and not missing
+        ok = not missing
+        if ok:
+            detail = "配置与密钥校验通过" if required else "配置校验通过（该类型无需密钥）"
+        else:
+            detail = f"缺少必需密钥：{', '.join(missing)}"
         return {
             "ok": ok,
             "provider": self.name,
@@ -237,7 +241,7 @@ class ASRProvider(ABC):
             "enabled": self.spec.enabled,
             "missing_secrets": missing,
             "capabilities": sorted(self.capabilities),
-            "detail": "配置与密钥校验通过" if ok else "密钥缺失或类型无必需密钥定义",
+            "detail": detail,
         }
 
     # -- 生命周期 -----------------------------------------------------------

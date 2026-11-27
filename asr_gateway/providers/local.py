@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -110,12 +111,35 @@ class LocalProvider(ASRProvider):
     def open_stream(self, config: StreamConfig) -> StreamSession:
         return LocalStreamSession(self, config)
 
+    async def probe(self) -> dict[str, Any]:
+        """本地自建 ASR 连通性探测（非计费）：请求 /health，任意非 5xx 响应视为可达。"""
+        base = await super().probe()
+        url = f"{self.base_url}/health"
+        try:
+            async with net.local_http_client(timeout=5.0) as client:
+                resp = await client.get(url)
+        except Exception as exc:  # noqa: BLE001
+            return {**base, "ok": False, "detail": f"本地服务不可达（{self.base_url}）：{exc}"}
+        if resp.status_code >= 500:
+            return {**base, "ok": False, "detail": f"本地服务异常（HTTP {resp.status_code}）"}
+        return {**base, "ok": True, "detail": f"本地服务连通正常（{self.base_url}，HTTP {resp.status_code}）"}
+
     def close_sync(self) -> None:
-        if self._client is not None:
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose):
             try:
-                self._client.close()
-            finally:
-                self._client = None
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(aclose())
+            return
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
 
     async def aclose(self) -> None:
         if self._client is not None:
