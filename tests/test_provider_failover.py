@@ -17,6 +17,7 @@ from asr_gateway.errors import (
     ProviderUnavailable,
     RemoteQuotaExhausted,
 )
+from asr_gateway.providers.base import AudioInput
 from asr_gateway.providers.tencent import TencentProvider
 from support import FAKES, behavior, build_engine, make_wav, parse_specs, run, tenant_provider, write_config
 
@@ -163,6 +164,33 @@ def test_tencent_error_mapping(tencent_provider, code, message, expect_type, exp
     assert mapped.details["action"] == "SentenceRecognition"
     if code:
         assert mapped.details["remote_code"] == code
+
+
+def test_tencent_short_never_sends_unsupported_input_sample_rate(tencent_provider, monkeypatch):
+    """腾讯 InputSampleRate 只支持 8000 且仅对 pcm 生效；wav 16k 绝不能传 16000。"""
+    captured: list[object] = []
+
+    async def fake_call(_self, request, _action, **_kwargs):
+        captured.append(request)
+
+        class _Resp:
+            Result = "你好"
+            AudioDuration = 1000
+            RequestId = "req-1"
+
+        return _Resp()
+
+    monkeypatch.setattr(TencentProvider, "_call", fake_call)
+
+    run(tencent_provider.transcribe_short(
+        AudioInput(data=b"wav-bytes", format="wav", sample_rate=16000, channels=1, duration_seconds=1.0)
+    ))
+    assert getattr(captured[0], "InputSampleRate", None) in (None, 0)
+
+    run(tencent_provider.transcribe_short(
+        AudioInput(data=b"pcm-bytes", format="pcm", sample_rate=8000, channels=1, duration_seconds=1.0)
+    ))
+    assert getattr(captured[1], "InputSampleRate", None) == 8000
 
 
 def test_tencent_429_is_mapped_to_retryable(tencent_provider):

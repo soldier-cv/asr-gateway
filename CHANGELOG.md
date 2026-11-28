@@ -14,7 +14,8 @@
 - 厂商适配：腾讯 WS 4003 不再误判为额度耗尽（实为服务未开通），`input_sample_rate` 仅对 PCM 生效；百度 WS 增加空闲超时；实时流 failover 尊重 `retryable` 并对厂商额度耗尽做本地校准；全部账号回报额度用尽时对外返回 `QUOTA_EXCEEDED` 而非 `PROVIDER_UNAVAILABLE`；短音频通道拒绝无法可靠判定长度的压缩格式（防止超长音频漏放）。
 - CI：manual 指定 `sha-*` 回滚 tag 时正确检出对应提交；健康探活改为容器内 `docker compose exec`；新增独立 migrate 步骤显式执行 `alembic upgrade head`。残缺旧库 stamp 前会校验基线表完整性并给出明确报错。
 - 文档与前端清理：README / INTEGRATION 中已删除的 `ADMIN_TOKEN` Bearer 示例改为登录 Cookie 流程；点数与「次数」口径统一；删除过期的 PyYAML / `/usage` 路由 / `schema_version` / 任务书描述；前端去掉重复保存入口与死代码，筛选切换加请求序号防止旧响应覆盖，精简实现说明类文案。前端包版本与后端对齐为 0.6.0。
-- 新增回归测试：双平面隔离（login/logout）、密钥脱敏、云厂商 unlimited 拒绝、额度提交失败释放预占，以及原有空种子回归。
+- 修复腾讯云一句话识别 `InvalidParameter input sample rate not supported`：`InputSampleRate` 按官方文档只在 pcm 且采样率为 8000 时传，wav/其它格式不再把探测到的 16000 透传给厂商（内置样音与真实调用均已验证通过）。
+- 新增回归测试：双平面隔离（login/logout）、密钥脱敏、云厂商 unlimited 拒绝、额度提交失败释放预占、腾讯短识别采样率参数，以及原有空种子回归。
 
 ## v0.6.0 - 2026-11-27
 

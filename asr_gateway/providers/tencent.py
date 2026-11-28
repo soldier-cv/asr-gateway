@@ -227,8 +227,15 @@ class TencentProvider(ASRProvider):
             "Data": base64.b64encode(data).decode("ascii"),
             "DataLen": len(data),
         }
-        if audio.sample_rate:
-            payload["InputSampleRate"] = int(audio.sample_rate)
+        # 腾讯云官方：InputSampleRate 仅支持 8000，且仅适用于 pcm 格式
+        # （wav 等非 PCM 音频传它会被 InvalidParameter 拒绝）。
+        # 不传时厂商按引擎采样率处理，16k_zh + 16k wav 正是默认组合。
+        if (
+            str(audio.format or "").lower() == "pcm"
+            and audio.sample_rate
+            and int(audio.sample_rate) == 8000
+        ):
+            payload["InputSampleRate"] = 8000
         req = models.SentenceRecognitionRequest()
         req.from_json_string(json.dumps(payload))
         resp = await self._call(req, "SentenceRecognition")
