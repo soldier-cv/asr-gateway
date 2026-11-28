@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
+# 计量库默认位置（不是可变配置）：env DATABASE_URL 或显式 db_path 可覆盖。
+DEFAULT_DATABASE_PATH = "data/asr_gateway.db"
+
 DEFAULT_SETTINGS_RAW: dict[str, Any] = {
     "on_quota_exhausted": "failover",
     "on_quota_exhausted_by_biz": {"short": "failover"},
@@ -18,7 +21,6 @@ DEFAULT_SETTINGS_RAW: dict[str, Any] = {
     "stream_idle_timeout_seconds": 20.0,
     "max_upload_mb": 100.0,
     "request_timeout_seconds": 60.0,
-    "database_path": "data/asr_gateway.db",
     "audit_retention_days": 30,
     "reconcile": {
         "enabled": True,

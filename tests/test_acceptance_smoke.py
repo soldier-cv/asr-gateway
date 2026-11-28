@@ -172,7 +172,7 @@ def _write_smoke_tree(tmp_path: Path) -> None:
                 },
             )
         ],
-        settings={"reconcile": {"enabled": False}, "database_path": "smoke.db"},
+        settings={"reconcile": {"enabled": False}},
     )
     lines = [f"ASR_GATEWAY_API_KEY={SMOKE_KEY}"]
     lines.extend(f"{key}={value}" for key, value in FAKE_SECRETS.items())

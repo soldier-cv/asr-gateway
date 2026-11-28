@@ -31,9 +31,6 @@ settings:
   # 单次厂商 HTTP 调用超时（秒）
   request_timeout_seconds: 60
 
-  # 本地计量库（sqlite）；相对路径相对当前工作目录
-  database_path: data/asr_gateway.db
-
   # 每日远端对账（GetUsageByDate）。本地计量为主，对账只用来补齐漏记。
   reconcile:
     enabled: true

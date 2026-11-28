@@ -26,7 +26,7 @@ def hash_api_key(raw: str) -> str:
 # CLI：python -m asr_gateway.apikeys create --name admin
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:
-    from .config import default_config_path, load_dotenv, ConfigManager
+    from .config import load_dotenv
     from .db import Store
     from pathlib import Path
 
@@ -42,19 +42,11 @@ def main(argv: list[str] | None = None) -> int:
     dis_p = sub.add_parser("disable", help="停用一个令牌")
     dis_p.add_argument("--name", required=True)
     for p in (create_p, list_p, dis_p):
-        p.add_argument("--db", default=None, help="sqlite 路径（默认取 providers.yaml 的 settings.database_path）")
-        p.add_argument("--config", default=None, help="providers.yaml 路径")
+        p.add_argument("--db", default="data/asr_gateway.db", help="sqlite 路径（默认 data/asr_gateway.db）")
     args = parser.parse_args(argv)
 
     load_dotenv(Path(".env"))
-    cfg_path = Path(args.config) if args.config else default_config_path()
-    db_path = args.db
-    if db_path is None:
-        try:
-            db_path = ConfigManager(cfg_path).snapshot().settings.database_path
-        except Exception:
-            db_path = "data/asr_gateway.db"
-    store = Store(db_path)
+    store = Store(args.db)
     store.init_schema()
 
     if args.cmd == "create":

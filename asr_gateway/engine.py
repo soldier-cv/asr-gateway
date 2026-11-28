@@ -79,9 +79,9 @@ class Engine:
             load_dotenv(Path(".env"))
         # 存储先行：配置入数据库后，ConfigManager 需要 Store 才能读写权威配置。
         # db_path 未显式指定时，用内置默认路径（避免先加载配置再建库的循环依赖）。
-        from .defaults import DEFAULT_SETTINGS_RAW
+        from .defaults import DEFAULT_DATABASE_PATH
 
-        engine_db_path = db_path or DEFAULT_SETTINGS_RAW["database_path"]
+        engine_db_path = db_path or DEFAULT_DATABASE_PATH
         self.store = Store(engine_db_path)
         self.store.init_schema()
         self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)

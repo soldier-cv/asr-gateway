@@ -203,7 +203,6 @@ class Settings:
     stream_reserve_seconds: float = 60.0
     max_upload_mb: float = 100.0
     request_timeout_seconds: float = 60.0
-    database_path: str = "data/asr_gateway.db"
     audit_retention_days: int = 30  # 审计日志保留天数，<=0 表示不自动清理
     reconcile: ReconcileSettings = field(default_factory=ReconcileSettings)
     token_billing: TokenBilling = field(default_factory=TokenBilling)
@@ -341,7 +340,6 @@ def _parse_settings(raw: Any) -> Settings:
         request_timeout_seconds=_as_number(
             raw.get("request_timeout_seconds", 60.0), field_name="request_timeout_seconds"
         ),
-        database_path=str(raw.get("database_path", "data/asr_gateway.db")),
         audit_retention_days=int(_as_number(raw.get("audit_retention_days", 30.0), field_name="audit_retention_days")),
         reconcile=reconcile,
         token_billing=billing,
@@ -730,7 +728,6 @@ def pool_to_raw(pool: PoolConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]
         "stream_reserve_seconds": s.stream_reserve_seconds,
         "max_upload_mb": s.max_upload_mb,
         "request_timeout_seconds": s.request_timeout_seconds,
-        "database_path": s.database_path,
         "audit_retention_days": s.audit_retention_days,
         "reconcile": {
             "enabled": s.reconcile.enabled,
