@@ -83,7 +83,6 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 | --- | --- | --- |
 | `ASR_GATEWAY_API_KEY` | 首启引导一枚全能力令牌（库内只存 sha256）。之后更推荐在控制台发放 | 必填 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 设了则启动即建管理员、跳过 `/setup` 向导；不设则由向导创建 | 按需 |
-| ~~`ADMIN_TOKEN`~~ | **已移除**（原静态管理后门）。管理面只认登录会话；Tests/CI 自建管理员并登录 | 不再支持 |
 | `ASR_SETUP_TOKEN` | 首启向导的一次性设置令牌；不设则自动生成 `secrets/setup_token`（权限 600），需从该文件读取后填入向导 | 按需 |
 | `ASR_GATEWAY_MCP_API_KEY` | MCP 工具的数据面令牌；不设则回退 `ASR_GATEWAY_API_KEY`。MCP 调用与 HTTP 一样校验 scope 并计入点数 | 按使用 MCP |
 | `DATABASE_URL` | 默认 sqlite；切 PostgreSQL/MySQL 才需要（需装对应驱动） | 按需 |
@@ -92,7 +91,7 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 | `ASR_TRUSTED_PROXY_COUNT` | 部署在 N 层可信反向代理后时设为 N，登录锁定/审计才按 `X-Forwarded-For` 取真实客户端 IP；默认 0（直连） | 按需 |
 | `ASR_COOKIE_SECURE` | 设为 1/true 时给会话 Cookie 加 `Secure`（仅 HTTPS 部署开启） | 按需 |
 
-云厂商密钥在控制台「提供商」页新增/编辑账号时直接填写 SecretId / SecretKey / AppId（内联存库，明文随配置落 DB，注意保护 `data/` 目录权限）。旧的 `secrets: env` / `env:TENCENT_2` / 文件路径引用方式仍兼容，但不再需要在 env 里填 `TENCENT_*`。
+云厂商密钥在控制台「提供商账号」页新增/编辑账号时直接填写，落库到 `data/`，注意保护目录权限。腾讯账号只需 SecretId / SecretKey；AppId 仅勾选实时流（stream）时才需要（在腾讯云「账号中心 → 账号信息」查看，它是 WS 协议 URL 的一部分，不是鉴权密钥）。Region 由 SDK 使用固定默认值 `ap-guangzhou`，不需要也不允许在页面配置。
 
 网关自己的 Key：
 
@@ -170,7 +169,7 @@ curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 
 ### 存储与 schema
 
-- 调用方只有一个真相源 `tokens` 表：旧式 API Key 与令牌共用该表，不再有独立的 `api_keys` 表，避免双写漂移。
+- 调用方凭证唯一真相源是 `tokens` 表，库内只存 sha256 与明文前 8 位。
 - `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；schema 版本以 Alembic 的 `alembic_version` 为准，旧库里的 `schema_version` 表仅为兼容读取保留，不作为迁移依据。
 - YAML 解析统一用 PyYAML（硬依赖），不再自带手写解析器。
 
@@ -205,7 +204,7 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
 
 ## 账号池、路由、额度
 
-一个账号实例就是一条配置，不是一种厂商；同一个 `type` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。镜像自带的 `providers.yaml` 里 `providers: []`，不在文件里预置账号；请在控制台「提供商账号」页新增，密钥由页面直接填写并落库。旧的 `secrets: env` / `env:前缀` / 文件路径引用仅为兼容已有部署保留，新账号不要使用。
+一个账号实例就是一条配置，不是一种厂商；同一个 `type` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。密钥只接受页面直填的密钥对象，`secrets: env` / `env:前缀` / 文件路径引用一律在配置阶段报错，不存在兼容模式。镜像自带的 `providers.yaml` 里 `providers: []`，只在首次初始化提供 settings 默认值，不预置账号。
 
 百度账号（`type: baidu`）的 `secrets` 需要 `APP_ID` / `API_KEY` / `SECRET_KEY` 三项（页面「提供商」新增账号时直接填，落库）；`options` 可选 `dev_pid_short`（默认 1537）、`dev_pid_stream`（默认 15372）、`cuid`（默认 `asr-gateway`）。短识别走 REST + access_token（适配器内缓存并在过期前自动刷新，Secret Key 变更会触发换新）；实时识别走 `wss://vop.baidu.com/realtime_asr`，固定 16kHz/16bit 单声道，采样率不符会在建连阶段直接报错而不静默降级。百度的实测错误码（如 3302 鉴权失败、3305 日量超限、3301 音频质量差）会映射成网关统一错误码并带入原始 `err_no`。
 

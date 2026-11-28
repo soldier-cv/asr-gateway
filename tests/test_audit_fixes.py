@@ -29,7 +29,7 @@ def test_page_config_survives_process_restart(tmp_path: Path) -> None:
     """页面保存的配置不能被镜像里的 providers.yaml 在重启时覆盖（S1）。"""
     cfg = _config(tmp_path)
     db_path = tmp_path / "cfg.db"
-    engine = Engine(config_path=cfg, db_path=db_path, env=dict(FAKE_ENV), admin_token_path=tmp_path / "admin_token")
+    engine = Engine(config_path=cfg, db_path=db_path, env=dict(FAKE_ENV))
     try:
         assert [p.name for p in engine.snapshot().providers] == ["acc1"]
         assert engine.store.config_source() == "file"
@@ -37,22 +37,23 @@ def test_page_config_survives_process_restart(tmp_path: Path) -> None:
         raw = engine.get_config()
         settings = dict(raw["settings"])
         providers = [dict(p) for p in raw["providers"]]
-        providers[0]["name"] = "acc2"
+        providers[0]["priority"] = 5
         engine.update_config(settings, providers)
-        assert [p.name for p in engine.snapshot().providers] == ["acc2"]
+        assert [p.name for p in engine.snapshot().providers] == ["acc1"]
         assert engine.store.config_source() == "page"
     finally:
         import asyncio as _asyncio
 
         _asyncio.run(engine.aclose())
 
-    # 新建一个 ConfigManager / Engine 模拟进程重启：yaml 里仍是 acc1，
-    # 但库里是 page 来源，必须保留 acc2。
+    # 新建一个 ConfigManager / Engine 模拟进程重启：yaml 里仍是默认 priority，
+    # 但库里是 page 来源，必须保留页面保存的 priority=5。
     engine2 = Engine(
-        config_path=cfg, db_path=db_path, env=dict(FAKE_ENV), admin_token_path=tmp_path / "admin_token"
+        config_path=cfg, db_path=db_path, env=dict(FAKE_ENV)
     )
     try:
-        assert [p.name for p in engine2.snapshot().providers] == ["acc2"]
+        assert [p.name for p in engine2.snapshot().providers] == ["acc1"]
+        assert engine2.snapshot().providers[0].priority == 5
         assert engine2.store.config_source() == "page"
         assert engine2.config.path == cfg
     finally:
@@ -74,7 +75,6 @@ def test_audit_actor_is_admin_username(tmp_path: Path, monkeypatch) -> None:
         config_path=cfg,
         db_path=tmp_path / "audit.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
     with TestClient(app) as client:
         assert client.post(
@@ -110,7 +110,7 @@ def test_setup_requires_one_time_token(tmp_path: Path, monkeypatch) -> None:
         config_path=cfg,
         db_path=tmp_path / "setup.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
+        secrets_dir=tmp_path,
     )
     with TestClient(app) as client:
         token_file = tmp_path / "setup_token"
@@ -140,7 +140,6 @@ def test_session_token_is_hashed_in_db(tmp_path: Path, monkeypatch) -> None:
         config_path=_config(tmp_path),
         db_path=tmp_path / "hash.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
     with TestClient(app) as client:
         resp = client.post("/admin/api/login", json={"username": "boss", "password": "hash-pass-123"})
@@ -165,7 +164,6 @@ def test_login_rate_limit(tmp_path: Path, monkeypatch) -> None:
         config_path=_config(tmp_path),
         db_path=tmp_path / "limit.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
     with TestClient(app) as client:
         for _ in range(5):
@@ -181,7 +179,7 @@ def test_mcp_tools_require_data_plane_credential(tmp_path: Path, monkeypatch) ->
     from asr_gateway import mcp
 
     cfg = _config(tmp_path)
-    engine = Engine(config_path=cfg, db_path=tmp_path / "mcp.db", env=dict(FAKE_ENV), admin_token_path=tmp_path / "admin_token")
+    engine = Engine(config_path=cfg, db_path=tmp_path / "mcp.db", env=dict(FAKE_ENV))
     monkeypatch.setattr("asr_gateway.mcp.get_engine", lambda: engine)
     monkeypatch.setenv("ASR_GATEWAY_API_KEY", "")
     monkeypatch.delenv("ASR_GATEWAY_MCP_API_KEY", raising=False)

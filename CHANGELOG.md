@@ -17,6 +17,13 @@
 - 修复腾讯云一句话识别 `InvalidParameter input sample rate not supported`：`InputSampleRate` 按官方文档只在 pcm 且采样率为 8000 时传，wav/其它格式不再把探测到的 16000 透传给厂商（内置样音与真实调用均已验证通过）。
 - 新增回归测试：双平面隔离（login/logout）、密钥脱敏、云厂商 unlimited 拒绝、额度提交失败释放预占、腾讯短识别采样率参数，以及原有空种子回归。
 
+### Removed（不再考虑兼容与历史包袱）
+- 删除全部 env / 文件引用密钥模式：`resolve_secrets()` 只接受页面直填的密钥对象，配置中出现 `env` / `env:前缀` / 文件路径一律 `ConfigError`。前端删除「页面直填 / 环境变量文件」模式切换与引用表达式输入框。
+- 腾讯配置去掉 Region 输入框（SDK 固定默认 `ap-guangzhou`）；AppId 只在勾选 stream 时显示与校验，short/file 账号不再要求。
+- 删除旧 `api_keys` 时代的全部兼容代码：`add_api_key` / `list_api_keys` / `disable_api_key` / `enabled_key_hashes` / `touch_api_key` / `generate_api_key` / `verify_api_key` / `legacy_key_matches` / `all_key_hashes`，`Engine.authorize()` / `has_api_keys()`，`/health` 的 `api_keys_configured` 字段，以及对应测试。
+- 删除 `admin_token_path` 兼容参数（改为明确命名的 `secrets_dir` 依赖注入）、旧库 `create_all` stamp 兼容、`schema_version` 表与 `set/get_schema_version`、若干无调用方的 Store 方法、`admin_auth` 的 `list_users` / `add_user` / `remove_user`、过期任务书 `TASK.md` 与 `secrets/*.env.example`。
+- README / INTEGRATION 中所有关于上述兼容层的描述同步删除。
+
 ## v0.6.0 - 2026-11-27
 
 ### Changed

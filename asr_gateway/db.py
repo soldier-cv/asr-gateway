@@ -15,7 +15,6 @@ import json
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -37,43 +36,19 @@ from .orm import (
 
 
 def _encode_secrets_ref(value: Any) -> str | None:
-    """把 provider 的 secrets 序列化入库：dict → JSON 对象；其余保持字符串引用。"""
-    if value is None or value == "":
+    """页面直填的密钥对象序列化为 JSON 入库。"""
+    if not value:
         return None
-    if isinstance(value, Mapping):
-        return json.dumps(dict(value), ensure_ascii=False)
-    return str(value)
+    if not isinstance(value, Mapping):
+        raise ValueError("secrets 必须是密钥对象")
+    return json.dumps(dict(value), ensure_ascii=False)
 
 
 def _decode_secrets_ref(value: str | None) -> Any:
-    """入库值还原：JSON 对象 → dict；其余（env / 路径）保持字符串。"""
+    """还原页面直填的密钥对象。"""
     if not value:
         return None
-    text = str(value).strip()
-    if text.startswith("{") and text.endswith("}"):
-        try:
-            decoded = json.loads(text)
-        except (ValueError, TypeError):
-            return value
-        if isinstance(decoded, dict):
-            return decoded
-    return value
-
-
-@dataclass(frozen=True)
-class UsageRecordView:
-    provider: str
-    biz: str
-    billing_month: str
-    unit: str
-    amount: float
-    duration_seconds: float | None
-    request_id: str | None
-    created_at: int
-
-
-# 兼容旧名（部分外部脚本 from db import UsageRecord）
-UsageRecordViewAlias = UsageRecordView
+    return json.loads(value)
 
 
 class Store:
@@ -106,61 +81,19 @@ class Store:
         finally:
             s.close()
 
-    SCHEMA_VERSION = 1
-
     def init_schema(self) -> None:
-        """应用 schema：走 Alembic 版本化迁移，不在启动热路径散落 DDL。
+        """应用 schema：唯一路径是 Alembic 版本化迁移。
 
-        生产由 CI/部署步骤显式执行 `alembic upgrade head`；这里再做一次幂等
-        upgrade 作为兜底（Alembic 对已到 head 的库是空操作），保证单进程本地
-        启动也有完整表结构。"""
-        try:
-            from alembic import command
-            from alembic.config import Config
-        except ImportError:  # 仅在连 Alembic 都没装的极简环境下兜底
-            from .orm import Base
-
-            with self._lock:
-                Base.metadata.create_all(self._engine)
-                self.set_schema_version(self.SCHEMA_VERSION)
-            return
+        生产由 CI 的 migrate 步骤显式执行；这里对已到 head 的库是空操作，
+        保证单进程本地启动也有完整表结构。没有 create_all 兜底、没有旧库 stamp。
+        """
+        from alembic import command
+        from alembic.config import Config
 
         project_root = Path(__file__).resolve().parent.parent
         cfg = Config(str(project_root / "alembic.ini"))
-        # alembic.ini 里 script_location 是相对路径；这里改成绝对路径，
-        # 否则从任意工作目录启动（如子进程/容器非 /app）都会找不到 migrations。
         cfg.set_main_option("script_location", str(project_root / "migrations"))
         cfg.set_main_option("sqlalchemy.url", self.url)
-        # 旧版由 create_all 建表的库：表已存在但 alembic_version 为空，
-        # 若直接从 base 跑 initial migration 会 CREATE TABLE 已存在的表并崩掉
-        # （v0.4.0 线上启动失败的根因）。检测到这种情况先 stamp 到 initial
-        # 基线，再升级到 head；全新库不受影响。
-        with self._lock, self._engine.connect() as conn:
-            inspector = inspect(self._engine)
-            versioned = (
-                conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
-                if inspector.has_table("alembic_version") else None
-            )
-            legacy = versioned is None and inspector.has_table("admin_users")
-        if legacy:
-            # 只有「完整」的旧库才能 stamp 到 initial 基线。残缺库 stamp 后
-            # 第二条迁移的 batch_alter_table('providers_config') 会直接崩，
-            # 与其给出难懂的 SQL 错误，不如在这里明确拒绝并给出处置建议。
-            baseline_tables = {
-                "usage_records", "remote_calibration", "tokens", "token_usage",
-                "providers_config", "gateway_settings", "config_meta",
-                "admin_users", "admin_sessions", "audit_log",
-            }
-            missing = sorted(t for t in baseline_tables if not inspector.has_table(t))
-            if missing:
-                raise RuntimeError(
-                    "检测到旧版 create_all 库缺少 initial 基线表：" + ", ".join(missing)
-                    + "。请先备份数据库并用 alembic stamp 基线后逐表补齐，或新建空库重新初始化；"
-                    "网关不会在启动热路径自愈 schema。"
-                )
-            command.stamp(cfg, "06f73fe40181")
-        # 迁移本身失败必须暴露：静默退回 create_all 会掩盖迁移错误，
-        # 让库结构与迁移版本脱节（后续新增列永远不会被补上）。
         command.upgrade(cfg, "head")
 
     # -- 用量流水 -----------------------------------------------------------
@@ -210,34 +143,6 @@ class Store:
                 .group_by(UsageRecord.provider, UsageRecord.biz)
             ).all()
         return {(r[0], r[1]): float(r[2] or 0.0) for r in rows}
-
-    def usage_record_count(self, provider: str, biz: str, billing_month: str) -> int:
-        with self._session() as s:
-            n = s.execute(
-                select(func.count(UsageRecord.id)).where(
-                    UsageRecord.provider == provider,
-                    UsageRecord.biz == biz,
-                    UsageRecord.billing_month == billing_month,
-                )
-            ).scalar_one()
-        return int(n or 0)
-
-    def recent_usage(self, limit: int = 50) -> list[UsageRecordView]:
-        with self._session() as s:
-            rows = s.execute(select(UsageRecord).order_by(UsageRecord.id.desc()).limit(int(limit))).scalars().all()
-        return [
-            UsageRecordView(
-                provider=r.provider,
-                biz=r.biz,
-                billing_month=r.billing_month,
-                unit=r.unit,
-                amount=float(r.amount),
-                duration_seconds=r.duration_seconds,
-                request_id=r.request_id,
-                created_at=int(r.created_at),
-            )
-            for r in rows
-        ]
 
     # -- 远端对账校准 -------------------------------------------------------
     def set_calibration(
@@ -309,67 +214,6 @@ class Store:
                 "source": r.source,
                 "fetched_at": int(r.fetched_at),
             }
-
-    def calibration_last_fetch(self, provider: str) -> int | None:
-        with self._session() as s:
-            ts = s.execute(
-                select(func.max(RemoteCalibration.fetched_at)).where(RemoteCalibration.provider == provider)
-            ).scalar_one()
-        return int(ts) if ts is not None else None
-
-    # -- API Key（兼容命名，统一落到 tokens 表：唯一真相源）-----------------
-    def add_api_key(self, name: str, key_hash: str) -> None:
-        """以 key_hash 登记一枚全能力令牌。旧 API Key 与令牌共用一张表。"""
-        with self._lock, self._session() as s:
-            existing = s.execute(select(Token).where(Token.key_hash == key_hash)).scalars().first()
-            if existing is None:
-                s.add(
-                    Token(
-                        name=name,
-                        key_prefix=key_hash[:8],
-                        key_hash=key_hash,
-                        scopes='["short", "file", "stream"]',
-                        business=name,
-                        monthly_limit=None,
-                        max_concurrent_stream=1,
-                        enabled=1,
-                        created_at=int(time.time()),
-                    )
-                )
-            else:
-                existing.enabled = 1
-
-    def enabled_key_hashes(self) -> list[tuple[int, str]]:
-        with self._session() as s:
-            rows = s.execute(select(Token.id, Token.key_hash).where(Token.enabled == 1)).all()
-        return [(int(r[0]), str(r[1])) for r in rows]
-
-    def touch_api_key(self, key_id: int) -> None:
-        with self._lock, self._session() as s:
-            row = s.get(Token, int(key_id))
-            if row is not None:
-                row.last_used_at = int(time.time())
-
-    def list_api_keys(self) -> list[dict[str, Any]]:
-        with self._session() as s:
-            rows = s.execute(select(Token).order_by(Token.id)).scalars().all()
-        return [
-            {
-                "id": int(r.id),
-                "name": r.name,
-                "created_at": int(r.created_at),
-                "last_used_at": None if r.last_used_at is None else int(r.last_used_at),
-                "enabled": int(r.enabled),
-            }
-            for r in rows
-        ]
-
-    def disable_api_key(self, name: str) -> bool:
-        with self._lock, self._session() as s:
-            rows = s.execute(select(Token).where(Token.name == name)).scalars().all()
-            for row in rows:
-                row.enabled = 0
-            return bool(rows)
 
     # -- 调用方令牌 --------------------------------------------------------
     def insert_token(
@@ -625,14 +469,6 @@ class Store:
             row = s.get(ConfigMeta, "revision")
             return int(row.value) if row is not None else 0
 
-    def bump_config_version(self) -> int:
-        with self._lock, self._session() as s:
-            return self._bump_version_locked(s)
-
-    def touch_config_version(self, version: int) -> None:
-        """外部（seed）写库后同步内存里的 last-seen 版本，避免误触发重载。"""
-        self._config_seen_version = int(version)
-
     def config_source(self) -> str:
         """当前库内配置的来源：file（文件种子/默认）或 page（页面保存）。
 
@@ -885,23 +721,6 @@ class Store:
         with self._lock, self._session() as s:
             return int(s.execute(delete(AuditLog).where(AuditLog.created_at < int(before))).rowcount or 0)
 
-    def set_schema_version(self, version: int) -> None:
-        from .orm import SchemaVersion
-
-        with self._lock, self._session() as s:
-            row = s.get(SchemaVersion, "schema")
-            if row is None:
-                s.add(SchemaVersion(key="schema", version=int(version)))
-            else:
-                row.version = int(version)
-
-    def get_schema_version(self) -> int:
-        from .orm import SchemaVersion
-
-        with self._session() as s:
-            row = s.get(SchemaVersion, "schema")
-            return int(row.version) if row is not None else 0
-
     # -- 维护 ---------------------------------------------------------------
     def checkpoint(self) -> None:
         """sqlite：把 WAL 收进主库；其余数据库无操作。"""
@@ -933,4 +752,4 @@ class Store:
         }
 
 
-__all__ = ["Store", "UsageRecordView", "normalize_database_url", "database_url_from_env"]
+__all__ = ["Store", "normalize_database_url", "database_url_from_env"]

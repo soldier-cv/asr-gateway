@@ -36,7 +36,6 @@ def test_admin_login_rejects_data_plane_credential(tmp_path: Path, monkeypatch: 
         config_path=cfg,
         db_path=tmp_path / "isolated.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
     with TestClient(app) as client:
         resp = client.post(

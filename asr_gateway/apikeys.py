@@ -14,35 +14,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
-import secrets
 import sys
-from typing import Iterable
-
-KEY_PREFIX = "asrk_"
-KEY_BYTES = 32  # token_urlsafe(32) ≈ 43 字符，256 bit 熵
-
-
-def generate_api_key() -> str:
-    """生成一个网关 API Key 明文（只应出现一次在创建者的终端里）。"""
-    return KEY_PREFIX + secrets.token_urlsafe(KEY_BYTES)
 
 
 def hash_api_key(raw: str) -> str:
-    """API Key 明文 -> sha256 十六进制哈希。"""
+    """API Key 明文 -> sha256 十六进制哈希。唯一的令牌凭证工具。"""
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def verify_api_key(raw: str | None, stored_hashes: Iterable[str]) -> str | None:
-    """常量时间比对一个明文 key 与库内所有哈希。命中返回该哈希，未命中返回 None。"""
-    if not raw:
-        return None
-    candidate = hash_api_key(raw)
-    matched: str | None = None
-    for stored in stored_hashes:
-        if hmac.compare_digest(candidate, stored):
-            matched = stored
-    return matched
 
 
 # --------------------------------------------------------------------------- #
@@ -126,8 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             disabled_tokens = service.disable_by_name(args.name)
         finally:
             service.close()
-        disabled_legacy = store.disable_api_key(args.name)
-        ok = disabled_tokens > 0 or disabled_legacy
+        ok = disabled_tokens > 0
         print("已停用" if ok else "未找到该令牌")
         return 0 if ok else 1
     return 1

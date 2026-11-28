@@ -46,14 +46,6 @@ SUPPORTED_CAPABILITIES: dict[str, frozenset[str]] = {
     "local": frozenset({"short", "stream"}),
 }
 
-# secrets: env 的默认环境变量前缀（按厂商类型区分）
-DEFAULT_ENV_PREFIX: dict[str, str] = {
-    "tencent": "TENCENT",
-    "baidu": "BAIDU",
-    "local": "LOCAL",
-}
-
-
 # --------------------------------------------------------------------------- #
 # .env 加载（不引入 python-dotenv，20 行足够）
 # --------------------------------------------------------------------------- #
@@ -363,60 +355,16 @@ def resolve_secrets(
     env: Mapping[str, str],
     provider_type: str = "tencent",
 ) -> dict[str, str]:
-    """解析账号的密钥来源。
+    """密钥只来自页面直填的内联对象。
 
-    支持四种写法：
-      0. 内联对象 ``{"SECRET_ID": ..., "SECRET_KEY": ..., "APP_ID": ...}`` —— 页面直填
-      1. ``secrets: secrets/tencent-acc1.env``  —— 独立 env 文件
-      2. ``secrets: env``                        —— 按厂商类型读默认前缀（TENCENT_* / BAIDU_*）
-      3. ``secrets: env:TENCENT_2``              —— 从进程环境读 ``TENCENT_2_*``
+    env / 文件引用是已被删除的旧设计，这里不再兼容：配置里出现字符串引用直接报错，
+    让问题在配置阶段暴露，而不是运行时悄悄读取一份无人维护的密钥文件。
     """
     if not spec:
         return {}
-    if isinstance(spec, Mapping):
-        return {str(k).strip(): str(v).strip() for k, v in spec.items() if str(v).strip()}
-    spec = str(spec).strip()
-    if spec == "env":
-        prefix = DEFAULT_ENV_PREFIX.get(provider_type, "TENCENT")
-        out = {}
-        for key, value in env.items():
-            if key.startswith(prefix + "_"):
-                out[key[len(prefix) + 1 :]] = value
-        return out
-    if spec.startswith("env:"):
-        prefix = spec[len("env:") :].strip()
-        if not prefix:
-            raise ConfigError("secrets: env: 后面必须跟环境变量前缀，例如 env:TENCENT_2")
-        out = {}
-        for key, value in env.items():
-            if key.startswith(prefix + "_"):
-                out[key[len(prefix) + 1 :]] = value
-        # 兼容 TENCENT_SECRET_ID_2 这种「后缀」写法
-        for base in ("SECRET_ID", "SECRET_KEY", "APP_ID"):
-            if base in out:
-                continue
-            for suffix in ("_2", "_3", "_4", "_5"):
-                cand = prefix + "_" + base + suffix
-                if cand in env:
-                    out[base] = env[cand]
-                    break
-        return out
-    path = (base_dir / spec).expanduser()
-    if not path.is_file():
-        raise ConfigError(f"secrets 文件不存在：{path}（参考 secrets/*.env.example）")
-    out: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key:
-            out[key] = value
-    return out
+    if not isinstance(spec, Mapping):
+        raise ConfigError("secrets 必须是页面直填的密钥对象，env / 文件引用已移除")
+    return {str(k).strip(): str(v).strip() for k, v in spec.items() if str(v).strip()}
 
 
 def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> ProviderSpec:
@@ -484,9 +432,10 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
         if lacking:
             raise ConfigError(
                 f"账号 {name}（type={ptype}）缺少必需密钥字段 {lacking}；"
-                f"secrets 来源：{secrets_spec or '(未配置)'}。"
-                "缺失即 fail-fast：绝不用空密钥继续运行。"
+                "请在控制台「提供商账号」页直填。缺失即 fail-fast：绝不用空密钥继续运行。"
             )
+        if ptype == "tencent" and "stream" in caps and not str(secrets.get("APP_ID", "")).strip():
+            raise ConfigError(f"账号 {name}（type=tencent）勾选了 stream，必须填写腾讯云 AppId")
         if ptype == "baidu" and "stream" in caps and not str(secrets.get("APP_ID", "")).strip().isdigit():
             raise ConfigError(f"账号 {name}（type=baidu）的 APP_ID 必须为纯数字，得到 {secrets.get('APP_ID')!r}")
     return ProviderSpec(

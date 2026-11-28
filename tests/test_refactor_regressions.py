@@ -46,7 +46,6 @@ def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         config_path=cfg,
         db_path=tmp_path / "refactor.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
 
 

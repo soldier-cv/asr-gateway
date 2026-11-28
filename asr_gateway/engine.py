@@ -30,27 +30,16 @@ _SENSITIVE_SECRET_KEYS = frozenset({"SECRET_ID", "SECRET_KEY", "API_KEY"})
 
 
 def _sanitize_provider_for_admin(raw: dict[str, Any]) -> dict[str, Any]:
-    """返回给管理端页面回显的账号视图：掩码敏感密钥，同时标注模式与已配置字段。"""
+    """回显账号：掩码敏感密钥，并标注已配置字段供「留空保留」使用。"""
     secrets = raw.get("secrets")
     if isinstance(secrets, dict):
-        mode = "inline"
         configured = sorted(k for k, v in secrets.items() if str(v or "").strip())
-        sanitized: Any = {
-            k: ("" if k in _SENSITIVE_SECRET_KEYS else v)
-            for k, v in secrets.items()
-        }
-    elif isinstance(secrets, str) and secrets.strip():
-        text = secrets.strip()
-        mode = "env" if (text == "env" or text.startswith("env:")) else "file"
-        configured = []
-        sanitized = text
+        sanitized: Any = {k: ("" if k in _SENSITIVE_SECRET_KEYS else v) for k, v in secrets.items()}
     else:
-        mode = "none"
         configured = []
         sanitized = None
     out = dict(raw)
     out["secrets"] = sanitized
-    out["secrets_mode"] = mode
     out["secrets_configured"] = configured
     return out
 
@@ -84,7 +73,7 @@ class Engine:
         config_path: str | Path | None = None,
         db_path: str | Path | None = None,
         env: dict[str, str] | None = None,
-        admin_token_path: str | Path | None = None,
+        secrets_dir: str | Path | None = None,
     ) -> None:
         if env is None:
             load_dotenv(Path(".env"))
@@ -107,13 +96,12 @@ class Engine:
         # 管理面：用户名+口令 + 会话（与数据面令牌完全独立）
         from .admin_auth import AdminService
 
-        # admin_token_path 仅为兼容旧签名保留：静态令牌已移除，这里只用它定位
-        # secrets 目录（首启设置令牌与初始口令文件都放这里）。
-        secrets_dir = Path(admin_token_path or Path("secrets") / "admin_token").parent
+        # 首启设置令牌与初始口令文件的位置。默认 secrets/，测试可注入临时目录。
+        secrets_root = Path(secrets_dir) if secrets_dir is not None else Path("secrets")
         self.admins = AdminService(
             self.store,
-            initial_password_path=secrets_dir / "admin_initial_password",
-            setup_token_path=secrets_dir / "setup_token",
+            initial_password_path=secrets_root / "admin_initial_password",
+            setup_token_path=secrets_root / "setup_token",
         )
         self.admins.bootstrap_if_empty()
         # 首启时立即生成设置令牌并落盘，运维可在启动后直接读取填入向导，
@@ -142,21 +130,6 @@ class Engine:
         # 唯一真相源是 tokens 表：引导 key 同步成一枚全能力、不限额令牌即可。
         self.tokens.sync_bootstrap(raw)
         logger.info("已从环境变量 %s 引导网关 API Key（库内只存 sha256）", ENV_API_KEY)
-
-    def has_api_keys(self) -> bool:
-        """是否已有可用凭证（统一看 tokens 表，无独立 api_keys 表）。"""
-        return self.tokens.has_tokens()
-
-    def authorize(self, raw_key: str | None) -> bool:
-        """兼容入口：校验凭证是否在 tokens 表且启用（默认拒绝）。
-
-        数据面实际走 ``authorize_call``（带 scope/额度）。这里供 CLI / 脚本做
-        简单「这把 key 能不能用」判断，唯一真相源仍是 tokens 表。
-        """
-        if not raw_key:
-            return False
-        row = self.tokens.match(raw_key)
-        return bool(row and row.get("enabled"))
 
     def authorize_call(self, raw_key: str | None, capability: str | None) -> Permit:
         """数据面鉴权。capability 为 short / file / stream；None 表示只读用量。"""
@@ -472,7 +445,6 @@ class Engine:
                 "last_error": self.config.last_error,
             },
             "providers": providers,
-            "api_keys_configured": self.has_api_keys(),
             "tokens_configured": self.tokens.has_tokens(),
             "usage_policy": pool.settings.on_quota_exhausted,
             "network": network_isolation_report(),

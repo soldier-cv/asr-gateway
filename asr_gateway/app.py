@@ -135,11 +135,11 @@ def create_app(
     config_path: str | Path | None = None,
     db_path: str | Path | None = None,
     start_reconciler: bool = True,
-    admin_token_path: str | Path | None = None,
+    secrets_dir: str | Path | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        engine = Engine(config_path=config_path, db_path=db_path, admin_token_path=admin_token_path)
+        engine = Engine(config_path=config_path, db_path=db_path, secrets_dir=secrets_dir)
         engine._reconciler_allowed = bool(start_reconciler)
         app.state.engine = engine
         set_engine(engine)

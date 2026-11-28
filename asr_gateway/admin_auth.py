@@ -264,15 +264,4 @@ class AdminService:
         self.store.delete_user_sessions_except(username, keep_token=keep_session_token)
         return True
 
-    # -- 管理接口 -----------------------------------------------------------
-    def list_users(self) -> list[dict[str, Any]]:
-        return self.store.list_admin_users()
 
-    def add_user(self, username: str, password: str) -> dict[str, Any]:
-        if not username or len(password) < 8:
-            raise Unauthorized("用户名非空且口令至少 8 个字符")
-        self.store.upsert_admin_user(username, hash_password(password), must_change=False)
-        return {"username": username, "created": True}
-
-    def remove_user(self, username: str) -> bool:
-        return self.store.delete_admin_user(username)

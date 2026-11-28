@@ -47,7 +47,6 @@ def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         config_path=cfg,
         db_path=tmp_path / "usage.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
 
 
@@ -149,7 +148,7 @@ def test_recognition_test_rejects_account_without_short(tmp_path, monkeypatch) -
     )
     app = create_app(
         config_path=cfg, db_path=tmp_path / "usage.db",
-        start_reconciler=False, admin_token_path=tmp_path / "admin_token",
+        start_reconciler=False,
     )
     with TestClient(app) as client:
         cookies = admin_cookies(client)

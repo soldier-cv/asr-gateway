@@ -92,8 +92,7 @@
             <tr v-for="p in rows" :key="p.name">
               <td>
                 <div class="cell-primary">{{ p.name }}</div>
-                <span v-if="p.type === 'tencent' && p.options && p.options.region" class="cell-sub">{{ p.options.region }}</span>
-                <span v-else-if="p.type === 'local' && p.options && p.options.base_url" class="cell-sub mono">{{ p.options.base_url }}</span>
+                <span v-if="p.type === 'local' && p.options && p.options.base_url" class="cell-sub mono">{{ p.options.base_url }}</span>
               </td>
               <td>{{ providerTypeLabel(p.type) }}</td>
               <td class="col-num">{{ p.priority }}</td>
@@ -203,46 +202,11 @@
         <div class="drawer-section">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap">
             <h3 class="drawer-section-title" style="margin: 0">平台凭据与参数 · {{ providerTypeLabel(form.type) }}</h3>
-            <div v-if="form.type !== 'local'" class="segmented" role="group" aria-label="密钥来源模式">
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="{ active: form.secretMode === 'inline' }"
-                @click="form.secretMode = 'inline'"
-              >
-                页面直填
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="{ active: form.secretMode === 'ref' }"
-                @click="form.secretMode = 'ref'"
-              >
-                环境变量 / 文件
-              </button>
-            </div>
-          </div>
-
-          <!-- 环境变量 / 文件引用 -->
-          <div v-if="form.type !== 'local' && form.secretMode === 'ref'" class="platform-panel" style="margin-bottom: 12px">
-            <div class="field">
-              <label class="field-label" for="pv-secret-ref">密钥引用表达式 <span class="req">*</span></label>
-              <input
-                id="pv-secret-ref"
-                v-model="form.secretRef"
-                type="text"
-                class="mono"
-                :placeholder="form.type === 'baidu' ? 'env 或 env:BAIDU_2 或 secrets/baidu.env' : 'env 或 env:TENCENT_2 或 secrets/tencent-acc1.env'"
-              >
-              <p class="field-hint">
-                填 <code>env</code> 读取默认前缀（{{ form.type === 'baidu' ? 'BAIDU_*' : 'TENCENT_*' }}）；填 <code>env:前缀</code> 读取指定前缀环境变量；或填写相对文件路径。
-              </p>
-            </div>
           </div>
 
           <!-- 腾讯云参数 -->
           <div v-if="form.type === 'tencent'" class="platform-panel">
-            <div v-if="form.secretMode === 'inline'" class="grid-2">
+            <div class="grid-2">
               <div class="field">
                 <label class="field-label" for="tc-sid">
                   <span>SecretId <span class="req" v-if="!hasConfiguredSecret('SECRET_ID')">*</span></span>
@@ -283,21 +247,9 @@
                   </button>
                 </div>
               </div>
-              <div class="field">
-                <label class="field-label" for="tc-appid">AppId <span class="opt">实时流需要</span></label>
-                <input id="tc-appid" v-model="form.secrets.APP_ID" type="text" autocomplete="off" placeholder="腾讯云账号 APPID">
-              </div>
-              <div class="field">
-                <label class="field-label" for="tc-region">地域 Region</label>
-                <input id="tc-region" v-model="form.options.region" type="text" placeholder="ap-guangzhou">
-              </div>
             </div>
 
             <div class="grid-2">
-              <div v-if="form.secretMode !== 'inline'" class="field">
-                <label class="field-label" for="tc-region-ref">地域 Region</label>
-                <input id="tc-region-ref" v-model="form.options.region" type="text" placeholder="ap-guangzhou">
-              </div>
               <div class="field">
                 <span class="field-label">对账时长单位</span>
                 <AppSelect v-model="form.options.usage_duration_unit" :options="durationUnitOptions" />
@@ -314,12 +266,25 @@
                 <label class="field-label" for="tc-est">实时流引擎</label>
                 <input id="tc-est" v-model="form.options.engine_stream" type="text" placeholder="16k_zh">
               </div>
+              <div v-if="form.caps.stream" class="field">
+                <label class="field-label" for="tc-appid">
+                  <span>AppId <span class="req">*</span></span>
+                  <span v-if="hasConfiguredSecret('APP_ID')" class="opt">已配置</span>
+                </label>
+                <input
+                  id="tc-appid"
+                  v-model="form.secrets.APP_ID"
+                  type="text"
+                  autocomplete="off"
+                  :placeholder="hasConfiguredSecret('APP_ID') ? '留空保持原 AppId 不变' : '账号中心可查，仅实时流需要'"
+                >
+              </div>
             </div>
           </div>
 
           <!-- 百度智能云参数 -->
           <div v-else-if="form.type === 'baidu'" class="platform-panel">
-            <div v-if="form.secretMode === 'inline'" class="grid-2">
+            <div class="grid-2">
               <div class="field">
                 <label class="field-label" for="bd-appid">AppID <span class="req">*</span></label>
                 <input id="bd-appid" v-model="form.secrets.APP_ID" type="text" autocomplete="off" placeholder="纯数字 AppID">
@@ -519,14 +484,11 @@ function emptyForm() {
     enabled: true,
     priority: 10,
     weight: 1,
-    secretMode: 'inline',
-    secretRef: 'env',
     secretsConfigured: [],
     caps: { short: true, file: false, stream: true },
     quota: emptyQuota(),
     secrets: { SECRET_ID: '', SECRET_KEY: '', APP_ID: '', API_KEY: '' },
     options: {
-      region: 'ap-guangzhou',
       usage_duration_unit: 'second',
       engine_short: '16k_zh',
       engine_file: '16k_zh',
@@ -552,21 +514,17 @@ const activeCapList = computed(() =>
 )
 
 function hasConfiguredSecret(key) {
-  return !!(editing.value && form.secretMode === 'inline' && form.secretsConfigured.includes(key))
+  return !!(editing.value && form.secretsConfigured.includes(key))
 }
 
 function secretSourceText(p) {
   if (p.type === 'local') return '无需密钥'
-  if (p.secrets_mode === 'inline') return '页面内联'
-  if (p.secrets_mode === 'env') return `环境变量 (${p.secrets})`
-  if (p.secrets_mode === 'file') return `文件 (${p.secrets})`
-  return '未配置'
+  return (p.secrets_configured || []).length ? '已配置' : '未配置'
 }
 
 function secretBadgeTone(p) {
   if (p.type === 'local') return 'neutral'
-  if (p.secrets_mode === 'none') return 'warning'
-  return 'info'
+  return (p.secrets_configured || []).length ? 'info' : 'warning'
 }
 
 function recTestTitle(p) {
@@ -583,19 +541,12 @@ function toForm(p) {
   f.priority = p.priority ?? 10
   f.weight = p.weight ?? 1
   f.secretsConfigured = Array.isArray(p.secrets_configured) ? [...p.secrets_configured] : []
-  if (typeof p.secrets === 'string' && p.secrets.trim()) {
-    f.secretMode = 'ref'
-    f.secretRef = p.secrets.trim()
-  } else {
-    f.secretMode = 'inline'
-    f.secretRef = p.type === 'baidu' ? 'env:BAIDU' : 'env'
-    if (p.secrets && typeof p.secrets === 'object') {
-      f.secrets = {
-        SECRET_ID: p.secrets.SECRET_ID || '',
-        SECRET_KEY: p.secrets.SECRET_KEY || '',
-        APP_ID: p.secrets.APP_ID || '',
-        API_KEY: p.secrets.API_KEY || '',
-      }
+  if (p.secrets && typeof p.secrets === 'object') {
+    f.secrets = {
+      SECRET_ID: p.secrets.SECRET_ID || '',
+      SECRET_KEY: p.secrets.SECRET_KEY || '',
+      APP_ID: p.secrets.APP_ID || '',
+      API_KEY: p.secrets.API_KEY || '',
     }
   }
   f.caps = { short: false, file: false, stream: false }
@@ -619,7 +570,6 @@ function toForm(p) {
     f.options.dev_pid_stream = opts.dev_pid_stream ?? 15372
     f.options.cuid = opts.cuid || 'asr-gateway'
   } else {
-    f.options.region = opts.region || 'ap-guangzhou'
     f.options.usage_duration_unit = opts.usage_duration_unit || 'second'
     f.options.engine_short = opts.engine_short || '16k_zh'
     f.options.engine_file = opts.engine_file || '16k_zh'
@@ -663,31 +613,22 @@ function buildPayload() {
   let secrets = null
   let options = {}
   if (form.type === 'tencent') {
-    if (form.secretMode === 'ref') {
-      secrets = form.secretRef.trim() || null
-    } else {
-      secrets = {
-        SECRET_ID: form.secrets.SECRET_ID.trim(),
-        SECRET_KEY: form.secrets.SECRET_KEY.trim(),
-        APP_ID: form.secrets.APP_ID.trim(),
-      }
+    secrets = {
+      SECRET_ID: form.secrets.SECRET_ID.trim(),
+      SECRET_KEY: form.secrets.SECRET_KEY.trim(),
     }
+    if (form.caps.stream) secrets.APP_ID = form.secrets.APP_ID.trim()
     options = {
-      region: form.options.region.trim() || 'ap-guangzhou',
       usage_duration_unit: form.options.usage_duration_unit || 'second',
       engine_short: form.options.engine_short.trim() || '16k_zh',
       engine_file: form.options.engine_file.trim() || '16k_zh',
       engine_stream: form.options.engine_stream.trim() || '16k_zh',
     }
   } else if (form.type === 'baidu') {
-    if (form.secretMode === 'ref') {
-      secrets = form.secretRef.trim() || null
-    } else {
-      secrets = {
-        APP_ID: form.secrets.APP_ID.trim(),
-        API_KEY: form.secrets.API_KEY.trim(),
-        SECRET_KEY: form.secrets.SECRET_KEY.trim(),
-      }
+    secrets = {
+      APP_ID: form.secrets.APP_ID.trim(),
+      API_KEY: form.secrets.API_KEY.trim(),
+      SECRET_KEY: form.secrets.SECRET_KEY.trim(),
     }
     options = {
       dev_pid_short: Number(form.options.dev_pid_short) || 1537,
@@ -750,12 +691,15 @@ async function commit() {
   if (!activeCapList.value.length) { dialogError.value = '请至少选择一种支持的能力'; return }
 
   if (form.enabled && form.type !== 'local') {
-    if (form.secretMode === 'ref') {
-      if (!form.secretRef.trim()) { dialogError.value = '请填写环境变量或密钥文件引用'; return }
-    } else if (form.type === 'tencent') {
-      if (!form.secrets.SECRET_ID.trim()) { dialogError.value = '请填写腾讯云 SecretId'; return }
+    if (form.type === 'tencent') {
+      if (!form.secrets.SECRET_ID.trim() && !hasConfiguredSecret('SECRET_ID')) {
+        dialogError.value = '请填写腾讯云 SecretId'; return
+      }
       if (!form.secrets.SECRET_KEY.trim() && !hasConfiguredSecret('SECRET_KEY')) {
         dialogError.value = '请填写腾讯云 SecretKey'; return
+      }
+      if (form.caps.stream && !form.secrets.APP_ID.trim() && !hasConfiguredSecret('APP_ID')) {
+        dialogError.value = '实时流需要腾讯云 AppId（账号中心可查）'; return
       }
     } else if (form.type === 'baidu') {
       if (!form.secrets.APP_ID.trim() || !form.secrets.API_KEY.trim()) {

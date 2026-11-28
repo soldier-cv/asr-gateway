@@ -60,7 +60,6 @@ def _make_app_with_billing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bill
         config_path=cfg,
         db_path=tmp_path / "billing.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
 
 

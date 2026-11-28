@@ -60,7 +60,7 @@ def make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_admin: boo
         config_path=cfg,
         db_path=tmp_path / "tokens.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
+        secrets_dir=tmp_path,
     )
 
 
@@ -113,14 +113,13 @@ def assert_plaintext_absent(store, raw: str) -> None:
     assert hashed.returncode == 0
 
 
-def _direct_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, admin_token_path: Path | None = None):
+def _direct_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ASR_GATEWAY_TOKEN_ENV", "test")
     monkeypatch.setenv("ASR_GATEWAY_API_KEY", "")
     return build_engine(
         tmp_path,
         providers=_providers(),
         settings={"reconcile": {"enabled": False}},
-        admin_token_path=admin_token_path or (tmp_path / "admin_token"),
     )
 
 
@@ -438,10 +437,10 @@ def test_admin_plane_rejects_agent_keys(tmp_path, monkeypatch):
         created = issue(client)
         raw = created["token"]
         token_id = created["id"]
-        legacy = "asrk_legacy_only_not_a_token"
         # 统一真相源：被停用的令牌仍是 agent 凭证（管理面 403），但数据面 401。
-        client.app.state.engine.store.add_api_key("legacy", hash_api_key(legacy))
-        client.app.state.engine.store.disable_api_key("legacy")
+        disabled = issue(client, name="disabled-agent")
+        legacy = disabled["token"]
+        client.app.state.engine.store.update_token(disabled["id"], {"enabled": 0})
 
         for method, path, payload in (
             ("GET", "/admin/api/tokens", None),

@@ -169,15 +169,6 @@ class AuditLog(Base):
     __table_args__ = (Index("idx_audit_created", "created_at"),)
 
 
-class SchemaVersion(Base):
-    """schema 版本：init_schema 时写入，供后续迁移判断。"""
-
-    __tablename__ = "schema_version"
-
-    key = Column(String(32), primary_key=True)
-    version = Column(Integer, nullable=False)
-
-
 def normalize_database_url(path_or_url: str | Path) -> str:
     """把 db_path 参数或 DATABASE_URL 归一化成 SQLAlchemy URL。
 
@@ -239,7 +230,6 @@ __all__ = [
     "AdminUser",
     "AdminSession",
     "AuditLog",
-    "SchemaVersion",
     "normalize_database_url",
     "create_db_engine",
     "database_url_from_env",

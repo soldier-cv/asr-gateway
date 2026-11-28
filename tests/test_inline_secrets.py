@@ -18,23 +18,16 @@ def test_resolve_secrets_inline_mapping():
     assert resolve_secrets({"SECRET_ID": "AKID123", "SECRET_KEY": ""}, base_dir=Path("/tmp"), env={}) == {"SECRET_ID": "AKID123"}
 
 
-def test_resolve_secrets_env_respects_provider_type():
-    env = {
-        "TENCENT_SECRET_ID": "tc-id",
-        "TENCENT_SECRET_KEY": "tc-key",
-        "BAIDU_APP_ID": "105000001",
-        "BAIDU_API_KEY": "bd-ak",
-        "BAIDU_SECRET_KEY": "bd-sk",
-    }
-    assert resolve_secrets("env", base_dir=Path("/tmp"), env=env, provider_type="tencent") == {
-        "SECRET_ID": "tc-id",
-        "SECRET_KEY": "tc-key",
-    }
-    assert resolve_secrets("env", base_dir=Path("/tmp"), env=env, provider_type="baidu") == {
-        "APP_ID": "105000001",
-        "API_KEY": "bd-ak",
-        "SECRET_KEY": "bd-sk",
-    }
+def test_resolve_secrets_rejects_legacy_refs():
+    """env / 文件引用已删除：出现字符串引用必须在配置阶段报错。"""
+    import pytest
+
+    from asr_gateway.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="页面直填"):
+        resolve_secrets("env", base_dir=Path("/tmp"), env={})
+    with pytest.raises(ConfigError, match="页面直填"):
+        resolve_secrets("secrets/foo.env", base_dir=Path("/tmp"), env={})
 
 
 def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -55,7 +48,6 @@ def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         config_path=cfg,
         db_path=tmp_path / "inline.db",
         start_reconciler=False,
-        admin_token_path=tmp_path / "admin_token",
     )
 
 
@@ -67,16 +59,15 @@ def test_inline_secrets_masked_on_read_and_preserved_on_blank_update(tmp_path, m
         cfg = client.get("/admin/api/config", cookies=cookies).json()
         settings = cfg["settings"]
         providers = cfg["providers"]
-        assert providers and providers[0]["secrets_mode"] == "env"
+        assert providers and providers[0]["secrets_configured"]
 
         inline = {"SECRET_ID": "AKID-inline", "SECRET_KEY": "secret-inline", "APP_ID": "1300000000"}
         providers[0]["secrets"] = inline
         resp = client.put("/admin/api/config", cookies=cookies, json={"settings": settings, "providers": providers})
         assert resp.status_code == 200, resp.text
 
-        # GET 回显：SECRET_KEY 必须脱敏为空，但标明已配置字段与 inline 模式
+        # GET 回显：鉴权凭证必须脱敏为空，APP_ID 可回显，且标明已配置字段
         back_provider = client.get("/admin/api/config", cookies=cookies).json()["providers"][0]
-        assert back_provider["secrets_mode"] == "inline"
         assert set(back_provider["secrets_configured"]) == {"SECRET_ID", "SECRET_KEY", "APP_ID"}
         # 所有鉴权凭证（含腾讯 SECRET_ID）都脱敏，APP_ID 不是密钥可回显。
         assert back_provider["secrets"]["SECRET_ID"] == ""

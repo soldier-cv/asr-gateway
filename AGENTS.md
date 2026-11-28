@@ -9,7 +9,7 @@
 - 数据库默认 `sqlite:///data/asr_gateway.db`；`DATABASE_URL` 可切 PostgreSQL。schema 由 Alembic 管理（`alembic upgrade head`）。
 - 两平面凭证：数据面 `X-API-Key` 或 `Authorization: Bearer <api-key>`（只查 tokens 表）；管理面用户名+口令登录会话 Cookie。
 - 静态管理令牌 `ADMIN_TOKEN` / `secrets/admin_token` 已彻底移除；管理面唯一凭证是登录会话 Cookie。脚本化部署用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 建管理员，首次口令在 `secrets/admin_initial_password`。
-- 云厂商密钥由用户在控制台「提供商账号」页直接填写并落库（v0.4.0 起）；env / 文件引用仅为兼容旧部署保留，新的 env 里不放 `TENCENT_*` / `BAIDU_*`。
+- 云厂商密钥由用户在控制台「提供商账号」页直接填写并落库；env / 文件引用模式已彻底删除，配置里出现字符串引用会直接报错。腾讯 AppId 仅 stream 能力需要，Region 固定用 SDK 默认值。
 - 生产入口：`docker compose -f /opt/deploy/asr-gateway/docker-compose.yml up -d`（宿主目录挂载配置与数据）。
 
 ## 2. 硬规则

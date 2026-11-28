@@ -155,7 +155,7 @@ def tenant_provider(
     weight: float = 1.0,
     capabilities: Iterable[str] = ("short", "file", "stream"),
     quota: dict[str, Any] | None = None,
-    secrets: str = "env",
+    secrets: Any = None,
     enabled: bool = True,
     provider_type: str = "tencent",
     options: dict[str, Any] | None = None,
@@ -176,8 +176,21 @@ def tenant_provider(
         "capabilities": caps,
         "quota": quota,
     }
+    if secrets is None:
+        secrets = "env"  # 默认用测试密钥生成页面直填形式
     if secrets:
-        spec["secrets"] = secrets
+        if isinstance(secrets, str):
+            # 旧用例里的 env / env:TENCENT_2 写法统一转成页面直填的密钥对象。
+            prefix = "TENCENT_2" if "TENCENT_2" in secrets else "TENCENT"
+            if provider_type == "baidu":
+                prefix = "BAIDU"
+            spec["secrets"] = {
+                k: FAKE_ENV.get(f"{prefix}_{k}", "")
+                for k in ("SECRET_ID", "SECRET_KEY", "APP_ID", "API_KEY")
+                if FAKE_ENV.get(f"{prefix}_{k}")
+            }
+        else:
+            spec["secrets"] = secrets
     if options:
         spec["options"] = options
     return spec
@@ -425,7 +438,7 @@ def build_engine(
     settings: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
     config_name: str = "providers.yaml",
-    admin_token_path: Path | None = None,
+    secrets_dir: Path | None = None,
 ) -> Engine:
     """按临时配置装配一个完整 Engine（假适配器 + 临时 sqlite）。"""
     settings = dict(settings or {})
@@ -435,7 +448,7 @@ def build_engine(
         config_path=cfg,
         db_path=tmp_path / f"{cfg.stem}-usage.db",
         env=dict(FAKE_ENV if env is None else env),
-        admin_token_path=admin_token_path,
+        secrets_dir=secrets_dir,
     )
 
 

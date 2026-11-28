@@ -14,7 +14,7 @@ import hashlib
 import pytest
 from starlette.testclient import TestClient
 
-from asr_gateway.apikeys import generate_api_key, hash_api_key, verify_api_key
+from asr_gateway.apikeys import hash_api_key
 from asr_gateway.config import ConfigError
 from asr_gateway.engine import Engine
 from asr_gateway.errors import ErrorCode, Unauthorized
@@ -32,15 +32,15 @@ def test_usage_requires_api_key(tmp_path):
     engine = build_engine(
         tmp_path, providers=[tenant_provider("tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA)]
     )
-    engine.store.add_api_key("pytest", hash_api_key(TEST_API_KEY))
-    assert engine.has_api_keys() is True
-    assert engine.authorize(TEST_API_KEY) is True
-    assert engine.authorize(None) is False
-    assert engine.authorize("") is False
-    assert engine.authorize("asrk_wrong_key") is False
+    engine.tokens.sync_bootstrap(TEST_API_KEY)
+    assert engine.tokens.has_tokens() is True
+    assert engine.tokens.match(TEST_API_KEY) is not None
+    assert engine.tokens.match(None) is None
+    assert engine.tokens.match("") is None
+    assert engine.tokens.match("wrong_key") is None
     # 前缀相似 / 长度不同的 key 都不许通过
-    assert engine.authorize(TEST_API_KEY[:-1]) is False
-    assert engine.authorize(TEST_API_KEY + "x") is False
+    assert engine.tokens.match(TEST_API_KEY[:-1]) is None
+    assert engine.tokens.match(TEST_API_KEY + "x") is None
 
 
 def test_no_keys_configured_denies_by_default(tmp_path, monkeypatch):
@@ -50,8 +50,8 @@ def test_no_keys_configured_denies_by_default(tmp_path, monkeypatch):
         tmp_path, providers=[tenant_provider("tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA)]
     )
     # build_engine 传了 env=FAKE_ENV，因此没有从 os.environ 引导 key
-    assert engine.has_api_keys() is False
-    assert engine.authorize(TEST_API_KEY) is False
+    assert engine.tokens.has_tokens() is False
+    assert engine.tokens.match(TEST_API_KEY) is None
 
 
 @pytest.fixture()
@@ -104,7 +104,7 @@ def test_http_401_shapes(app_client):
     # 5) /health 不需要 key（给探活用），且不泄露密钥
     health = app_client.get("/health").json()
     assert health["status"] == "ok"
-    assert health["api_keys_configured"] is True
+    assert health["tokens_configured"] is True
     assert "SECRET" not in str(health)
 
 
@@ -133,31 +133,20 @@ def test_http_401_when_store_has_no_key(tmp_path, monkeypatch):
 def test_missing_secret_fails_fast_at_engine_build(tmp_path):
     cfg = write_config(
         tmp_path / "providers.yaml",
-        providers=[tenant_provider("tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA, secrets="env")],
-        settings={"reconcile": {"enabled": False}},
-    )
-    env_without_secret = {"TENCENT_SECRET_ID": "AKIDonlyid"}  # 故意缺 SECRET_KEY
-    with pytest.raises(ConfigError) as excinfo:
-        Engine(config_path=cfg, db_path=tmp_path / "x.db", env=env_without_secret)
-    message = excinfo.value.message
-    assert "SECRET_KEY" in message
-    assert "fail-fast" in message
-    assert excinfo.value.code == ErrorCode.CONFIG_ERROR
-
-
-def test_missing_secret_file_fails_fast(tmp_path):
-    cfg = write_config(
-        tmp_path / "providers.yaml",
         providers=[
             tenant_provider(
-                "tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA, secrets="secrets/not-exist.env"
+                "tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA,
+                secrets={"SECRET_ID": "AKIDonlyid"},  # 故意缺 SECRET_KEY
             )
         ],
         settings={"reconcile": {"enabled": False}},
     )
     with pytest.raises(ConfigError) as excinfo:
-        Engine(config_path=cfg, db_path=tmp_path / "x.db", env=dict(FAKE_ENV))
-    assert "secrets 文件不存在" in excinfo.value.message
+        Engine(config_path=cfg, db_path=tmp_path / "x.db", env={})
+    message = excinfo.value.message
+    assert "SECRET_KEY" in message
+    assert "fail-fast" in message
+    assert excinfo.value.code == ErrorCode.CONFIG_ERROR
 
 
 def test_disabled_provider_may_omit_secrets(tmp_path):
@@ -183,7 +172,11 @@ def test_app_startup_fails_without_vendor_secret(tmp_path, monkeypatch):
         monkeypatch.setenv(var, "")
     cfg = write_config(
         tmp_path / "providers.yaml",
-        providers=[tenant_provider("tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA, secrets="env")],
+        # 页面直填缺 SECRET_KEY：配置阶段必须 fail-fast
+        providers=[tenant_provider(
+            "tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA,
+            secrets={"SECRET_ID": "AKIDonlyid"},
+        )],
         settings={"reconcile": {"enabled": False}},
     )
     app = create_app(config_path=cfg, db_path=tmp_path / "boom.db", start_reconciler=False)
@@ -197,8 +190,10 @@ def test_app_startup_fails_without_vendor_secret(tmp_path, monkeypatch):
 # API Key 存储纪律
 # --------------------------------------------------------------------------- #
 def test_api_key_generation_and_storage_discipline(tmp_path):
-    raw = generate_api_key()
-    assert raw.startswith("asrk_")
+    from asr_gateway.tokens import generate_token
+
+    raw = generate_token("live")
+    assert raw.startswith("asr_live_")
     assert len(raw) > 40, "token_urlsafe(32) 约 43 字符，约 256 bit 熵"
 
     digest = hash_api_key(raw)
@@ -206,29 +201,19 @@ def test_api_key_generation_and_storage_discipline(tmp_path):
     assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
     assert digest == hashlib.sha256(raw.encode()).hexdigest()
 
-    # 常量时间比对的语义：命中返回哈希，未命中返回 None
-    assert verify_api_key(raw, [digest]) == digest
-    assert verify_api_key("asrk_other", [digest]) is None
-    assert verify_api_key(None, [digest]) is None
-    # 大小写/空白不同的 key 也不许误判
-    assert verify_api_key(raw.upper(), [digest]) is None
-    assert verify_api_key(raw + "\n", [digest]) is None
-
     engine = build_engine(
         tmp_path, providers=[tenant_provider("tencent-acc1", capabilities=SHORT_ONLY, quota=QUOTA)]
     )
-    engine.store.add_api_key("bot", digest)
-    stored = engine.store.enabled_key_hashes()
-    assert [h for _, h in stored] == [digest]
-    listing = engine.store.list_api_keys()
-    assert "key_hash" not in listing[0]
-    assert raw not in str(listing)
+    engine.tokens.sync_bootstrap(raw)
+    row = engine.tokens.match(raw)
+    assert row is not None
+    assert row["key_hash"] == digest
+    assert engine.tokens.match(raw.upper()) is None
+    assert engine.tokens.match(raw + "\n") is None
 
     # 禁用后立即失效
-    assert engine.authorize(raw) is True
-    assert engine.store.touch_api_key(1) is None
-    assert engine.store.disable_api_key("bot") is True
-    assert engine.authorize(raw) is False
+    engine.store.update_token(row["id"], {"enabled": 0})
+    assert engine.tokens.match(raw)["enabled"] == 0
 
 
 def test_unauthorized_error_shape():
