@@ -2,7 +2,7 @@
 
 所有值得注意的变更都记录在此。格式遵循 Keep a Changelog，版本遵循 SemVer。
 
-## Unreleased
+## v0.7.0 - 2026-11-28
 
 ### Added
 - 预占计数从进程内存迁到数据库 `reservations` 表（事务化原子写入）：令牌点数、厂商额度、实时并发与登录失败锁定在多 worker / 多实例间共享，护栏不再被副本数放大。新增 Alembic 迁移 `b8c4e1f3a2d7`。
@@ -14,8 +14,7 @@
 - 配置读取与版本号在同一会话快照中读取，避免读到旧配置却记下新版本号。
 - 腾讯实时识别最终帧用已收到的稳态文本回填 `FINAL.text`；MP3 探测补齐 MPEG2 Layer I 码率表并修正 MPEG2.5 采样率映射；对账间隔下限收紧到 24 小时，与文档一致。
 
-### Fixed
-- 全新安装的账号池不再预置 `tencent-acc1` / `tencent-acc2` / `local-sensevoice` 三个样例账号：仓库内置的 `providers.yaml` 与 `asr_gateway/defaults.py` 默认种子均改为空账号池，云厂商密钥不再要求从 env 读取。账号与密钥一律由用户在控制台「提供商账号」页填写并落库；旧的 `secrets: env` / `env:前缀` / 文件引用仅为兼容已有部署保留。
+- 全新安装的账号池不再预置 `tencent-acc1` / `tencent-acc2` / `local-sensevoice` 三个样例账号：仓库内置的 `providers.yaml` 与 `asr_gateway/defaults.py` 默认种子均改为空账号池，云厂商密钥不再要求从 env 读取。账号与密钥一律由用户在控制台「提供商账号」页填写并落库；env / 文件引用模式在本版本已彻底删除（见下方 Removed）。
 - 双平面隔离补齐最后一个缺口：`/admin/api/login` 与 `/admin/api/logout` 也会拒绝携带数据面令牌的请求（此前只有挂 `require_admin` 的端点拦）。新增 `ASR_TRUSTED_PROXY_COUNT`：反向代理部署按 `X-Forwarded-For` 取真实客户端 IP 做登录锁定与审计，避免任一攻击者借共享代理 IP 锁死全部管理员。
 - 密钥回显脱敏覆盖全部调用凭证：除 `SECRET_KEY` 外，腾讯 `SECRET_ID` 与百度 `API_KEY` 也不再明文回显；页面相应输入框改为密码框并支持「留空保留原值」。云厂商账号不再允许 `unlimited: true`，本地自建切换回云厂商时会复位额度。
 - 额度记账：提交用量改为「先落库再清预占」，DB 写失败时归还预占而不是永久漏记；预占低于最小计量单位（1 次/1 秒）直接拒绝；对账高水位改为存储层原子抬高（`UPDATE ... WHERE amount < new`），跨月对账写入对应账期。
@@ -23,7 +22,7 @@
 - 配置保存把「配置内容 + 版本号 + 来源标记」放进同一事务，避免两步之间进程退出导致页面配置被 yaml 重新覆盖；`mark_dirty()` 对 page 来源配置也能强制重载。审计日志保留天数改为页面保存后立即生效。
 - 厂商适配：腾讯 WS 4003 不再误判为额度耗尽（实为服务未开通），`input_sample_rate` 仅对 PCM 生效；百度 WS 增加空闲超时；实时流 failover 尊重 `retryable` 并对厂商额度耗尽做本地校准；全部账号回报额度用尽时对外返回 `QUOTA_EXCEEDED` 而非 `PROVIDER_UNAVAILABLE`；短音频通道拒绝无法可靠判定长度的压缩格式（防止超长音频漏放）。
 - CI：manual 指定 `sha-*` 回滚 tag 时正确检出对应提交；健康探活改为容器内 `docker compose exec`；新增独立 migrate 步骤显式执行 `alembic upgrade head`。残缺旧库 stamp 前会校验基线表完整性并给出明确报错。
-- 文档与前端清理：README / INTEGRATION 中已删除的 `ADMIN_TOKEN` Bearer 示例改为登录 Cookie 流程；点数与「次数」口径统一；删除过期的 PyYAML / `/usage` 路由 / `schema_version` / 任务书描述；前端去掉重复保存入口与死代码，筛选切换加请求序号防止旧响应覆盖，精简实现说明类文案。前端包版本与后端对齐为 0.6.0。
+- 文档与前端清理：README / INTEGRATION 中已删除的 `ADMIN_TOKEN` Bearer 示例改为登录 Cookie 流程；点数与「次数」口径统一；删除过期的 PyYAML / `/usage` 路由 / `schema_version` / 任务书描述；前端去掉重复保存入口与死代码，筛选切换加请求序号防止旧响应覆盖，精简实现说明类文案。前端包版本与后端对齐为 0.7.0。
 - 修复腾讯云一句话识别 `InvalidParameter input sample rate not supported`：`InputSampleRate` 按官方文档只在 pcm 且采样率为 8000 时传，wav/其它格式不再把探测到的 16000 透传给厂商（内置样音与真实调用均已验证通过）。
 - 新增回归测试：双平面隔离（login/logout）、密钥脱敏、云厂商 unlimited 拒绝、额度提交失败释放预占、腾讯短识别采样率参数，以及原有空种子回归。
 
@@ -32,6 +31,7 @@
 - 腾讯配置去掉 Region 输入框（SDK 固定默认 `ap-guangzhou`）；AppId 只在勾选 stream 时显示与校验，short/file 账号不再要求。
 - 删除旧 `api_keys` 时代的全部兼容代码：`add_api_key` / `list_api_keys` / `disable_api_key` / `enabled_key_hashes` / `touch_api_key` / `generate_api_key` / `verify_api_key` / `legacy_key_matches` / `all_key_hashes`，`Engine.authorize()` / `has_api_keys()`，`/health` 的 `api_keys_configured` 字段，以及对应测试。
 - 删除 `admin_token_path` 兼容参数（改为明确命名的 `secrets_dir` 依赖注入）、旧库 `create_all` stamp 兼容、`schema_version` 表与 `set/get_schema_version`、若干无调用方的 Store 方法、`admin_auth` 的 `list_users` / `add_user` / `remove_user`、过期任务书 `TASK.md` 与 `secrets/*.env.example`。
+- 删除死配置 `settings.database_path`（页面改了从不生效）；计量库路径由 `DATABASE_URL` 或显式 `db_path` 决定，CLI 默认固定为 `data/asr_gateway.db`。
 - README / INTEGRATION 中所有关于上述兼容层的描述同步删除。
 
 ## v0.6.0 - 2026-11-27
