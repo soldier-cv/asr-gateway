@@ -1,7 +1,8 @@
 """内置默认配置：当数据库与 providers.yaml 都为空时的开箱即用种子。
 
-真实密钥不在此处——它们始终来自 env（不可变值），配置里只放 secrets 引用。
-首次启动后这份默认会写入数据库，此后以数据库为准，页面可改。
+账号池默认留空：厂商账号与密钥都由用户在控制台「提供商账号」页填写并落库，
+不在 env 里预置任何云厂商密钥。首次启动后这份默认会写入数据库，
+此后以数据库为准，页面可改。
 """
 
 from __future__ import annotations
@@ -32,25 +33,6 @@ DEFAULT_SETTINGS_RAW: dict[str, Any] = {
     },
 }
 
-DEFAULT_PROVIDERS_RAW: list[dict[str, Any]] = [
-    {
-        "name": "tencent-acc1",
-        "type": "tencent",
-        "enabled": True,
-        "priority": 10,
-        "weight": 1.0,
-        "capabilities": ["short", "file", "stream"],
-        "quota": {
-            "short": {"unit": "count", "monthly": 5000},
-            "stream": {"unit": "hour", "monthly": 5},
-            "file": {"unit": "hour", "monthly": 5},
-        },
-        "secrets": "env",
-        "options": {
-            "region": "ap-guangzhou",
-            "engine_short": "16k_zh",
-            "engine_file": "16k_zh",
-            "engine_stream": "16k_zh",
-        },
-    },
-]
+# 空账号池：全新安装不预置任何样例账号，也不依赖 env 里的云厂商密钥。
+# 用户到控制台「提供商账号」页新增账号时，密钥由页面直接填写并落库。
+DEFAULT_PROVIDERS_RAW: list[dict[str, Any]] = []

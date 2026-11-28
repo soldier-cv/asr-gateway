@@ -2,7 +2,7 @@
 
 调用方对接见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
 
-独立的多厂商 ASR 网关。调用方只认一个地址、一个 `X-API-Key`。用哪家厂商、哪个账号，由服务端 `providers.yaml` 决定，改配置热生效。
+独立的多厂商 ASR 网关。调用方只认一个地址、一个 `X-API-Key`。用哪家厂商、哪个账号，由管理控制台「提供商账号」页配置并落库，保存即热生效；全新安装的账号池为空，需要用户自己添加账号并填写密钥。
 
 默认监听 `0.0.0.0:8720`。账号池支持腾讯云、百度智能云和本地自建 ASR（`127.0.0.1:8710`，SenseVoice）兜底；同一类型可配多个账号。百度目前提供 `short` / `stream` 两个能力（长音频 `file` 暂不声明，见「已知限制」）。
 
@@ -65,7 +65,7 @@ chmod 600 .env
 .venv/bin/uvicorn asr_gateway.app:app --host 0.0.0.0 --port 8720
 ```
 
-缺密钥或 `providers.yaml` 不合法时，进程在启动阶段失败，不会带着半截配置对外服务。
+已启用的账号缺密钥、或配置不合法时，进程在启动阶段失败，不会带着半截配置对外服务。全新安装账号池为空，无需在 env 里填任何云厂商密钥即可启动。
 
 ```bash
 curl -s http://127.0.0.1:8720/health
@@ -184,7 +184,7 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
 
 ## 配置与存储
 
-可变配置（供应商账号、云厂商密钥、额度、超时、额度策略、对账开关）全部在**控制台页面**管理并落库，保存后即时热生效。env 只保留无法在页面配置的值（引导 Key、DATABASE_URL、首启设置项）。`providers.yaml` 退化为首次初始化的可选种子（也可完全不提供，用内置默认）。
+可变配置（供应商账号、云厂商密钥、额度、超时、额度策略、对账开关）全部在**控制台页面**管理并落库，保存后即时热生效。env 只保留无法在页面配置的值（引导 Key、DATABASE_URL、首启设置项），不放任何云厂商密钥。`providers.yaml` 退化为首次初始化的可选种子，其 `providers` 默认为空（只提供 settings 默认值；也可完全不提供，用内置默认）。页面保存过配置后，数据库是唯一真相源，该文件即使变化也不会覆盖页面配置。
 
 存储层是 SQLAlchemy ORM，默认 sqlite（零运维）。设置 `DATABASE_URL` 即可切换到 PostgreSQL / MySQL（需装对应驱动，见 `requirements.txt`），业务代码不需要改动。管理接口：
 
@@ -198,7 +198,7 @@ v0.4.0 之前的应用用 `create_all` 建表，`alembic_version` 表可能存�
 
 ## 账号池、路由、额度
 
-`providers.yaml` 里每一条是一个账号实例，不是一种厂商。同一个 `type` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。
+一个账号实例就是一条配置，不是一种厂商；同一个 `type` 可以出现多次。字段：`name` / `type` / `enabled` / `priority`（小的优先）/ `weight`（同优先级加权随机）/ `capabilities` / `quota` / `secrets` / `options`。镜像自带的 `providers.yaml` 里 `providers: []`，不在文件里预置账号；请在控制台「提供商账号」页新增，密钥由页面直接填写并落库。旧的 `secrets: env` / `env:前缀` / 文件路径引用仅为兼容已有部署保留，新账号不要使用。
 
 百度账号（`type: baidu`）的 `secrets` 需要 `APP_ID` / `API_KEY` / `SECRET_KEY` 三项（页面「提供商」新增账号时直接填，落库）；`options` 可选 `dev_pid_short`（默认 1537）、`dev_pid_stream`（默认 15372）、`cuid`（默认 `asr-gateway`）。短识别走 REST + access_token（适配器内缓存并在过期前自动刷新，Secret Key 变更会触发换新）；实时识别走 `wss://vop.baidu.com/realtime_asr`，固定 16kHz/16bit 单声道，采样率不符会在建连阶段直接报错而不静默降级。百度的实测错误码（如 3302 鉴权失败、3305 日量超限、3301 音频质量差）会映射成网关统一错误码并带入原始 `err_no`。
 

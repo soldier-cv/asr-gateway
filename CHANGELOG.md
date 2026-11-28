@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### Fixed
+- 全新安装的账号池不再预置 `tencent-acc1` / `tencent-acc2` / `local-sensevoice` 三个样例账号：仓库内置的 `providers.yaml` 与 `asr_gateway/defaults.py` 默认种子均改为空账号池，云厂商密钥不再要求从 env 读取。账号与密钥一律由用户在控制台「提供商账号」页填写并落库；旧的 `secrets: env` / `env:前缀` / 文件引用仅为兼容已有部署保留。
+- 新增回归测试：校验仓库种子与内置默认都是空账号池，且无云厂商环境变量也能正常启动。
+
 ## v0.6.0 - 2026-11-27
 
 ### Changed
