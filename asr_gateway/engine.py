@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigManager, PoolConfig, default_config_path, load_dotenv
-from .db import Store
+from .db import ConfigVersionConflict, Store
 from .providers import ProviderRegistry
 from .quota import QuotaManager
 from .reconcile import Reconciler
@@ -196,26 +196,33 @@ class Engine:
             "source": self.config.path.name,
         }
 
-    def _check_expected_version(self, expected_version: int | None) -> None:
+    @staticmethod
+    def _validate_expected_version(expected_version: Any) -> int | None:
+        """只做类型归一化；真正的版本校验与写入在数据库同一事务里完成。"""
         if expected_version is None:
-            return
-        from .errors import Conflict
-
+            return None
         from .errors import BadRequest
 
         try:
-            submitted = int(expected_version)
+            return int(expected_version)
         except (TypeError, ValueError):
             raise BadRequest("expected_version 必须是整数") from None
-        current = self.store.config_version()
-        if submitted != current:
-            raise Conflict(
-                f"配置已被其他会话更新（当前版本 {current}，提交版本 {submitted}），请刷新后重试",
-                details={"current_version": current, "expected_version": submitted},
-            )
 
-    def _apply_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> dict[str, Any]:
-        pool = self.config.save_raw_config(settings, providers)
+    def _apply_config(
+        self, settings: dict[str, Any], providers: list[dict[str, Any]], *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        from .errors import Conflict
+
+        try:
+            pool = self.config.save_raw_config(
+                settings, providers, expected_version=expected_version
+            )
+        except ConfigVersionConflict as exc:
+            raise Conflict(
+                f"配置已被其他会话更新（当前版本 {exc.current}，提交版本 {expected_version}），请刷新后重试",
+                details={"current_version": exc.current, "expected_version": expected_version},
+            ) from exc
         self.registry.sync(list(pool.providers), pool.settings)
         if self._reconciler_allowed:
             self.reconciler.resync(pool.settings)
@@ -229,21 +236,21 @@ class Engine:
         *,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        """整体保存配置：乐观锁校验 → 保留未修改密钥 → 校验落库 → 立即生效。"""
-        self._check_expected_version(expected_version)
+        """整体保存配置：保留未修改密钥 → 校验落库（含原子乐观锁）→ 立即生效。"""
+        expected_version = self._validate_expected_version(expected_version)
         _, existing_list = self.config.raw_config()
         existing_map = {str(p.get("name", "")): p for p in existing_list}
         merged_providers = [
             _merge_provider_secrets(p, existing_map.get(str(p.get("name", ""))))
             for p in providers
         ]
-        return self._apply_config(settings, merged_providers)
+        return self._apply_config(settings, merged_providers, expected_version=expected_version)
 
     def update_settings(
         self, settings_patch: dict[str, Any], *, expected_version: int | None = None
     ) -> dict[str, Any]:
         """仅更新全局设置，不动厂商账号池，彻底隔离两张页面的并发修改。"""
-        self._check_expected_version(expected_version)
+        expected_version = self._validate_expected_version(expected_version)
         current_settings, current_providers = self.config.raw_config()
         merged_settings = dict(current_settings)
         for key, value in settings_patch.items():
@@ -253,22 +260,30 @@ class Engine:
                 merged_settings[key] = base_sub
             else:
                 merged_settings[key] = value
-        return self._apply_config(merged_settings, current_providers)
+        return self._apply_config(merged_settings, current_providers, expected_version=expected_version)
 
-    def create_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
+    def create_provider(
+        self, provider: dict[str, Any], *, expected_version: int | None = None
+    ) -> dict[str, Any]:
         """新增单个厂商账号，不覆盖其他账号与全局设置。"""
         from .errors import Conflict
+
+        expected_version = self._validate_expected_version(expected_version)
 
         current_settings, current_providers = self.config.raw_config()
         name = str(provider.get("name", "")).strip()
         if any(str(p.get("name", "")) == name for p in current_providers):
             raise Conflict(f"账号名称 {name!r} 已存在")
         next_providers = list(current_providers) + [_merge_provider_secrets(provider, None)]
-        return self._apply_config(current_settings, next_providers)
+        return self._apply_config(current_settings, next_providers, expected_version=expected_version)
 
-    def update_provider(self, original_name: str, provider: dict[str, Any]) -> dict[str, Any]:
+    def update_provider(
+        self, original_name: str, provider: dict[str, Any], *, expected_version: int | None = None
+    ) -> dict[str, Any]:
         """更新单个厂商账号（支持重命名，自动保留未改动的内联敏感密钥）。"""
         from .errors import Conflict, NotFound
+
+        expected_version = self._validate_expected_version(expected_version)
 
         current_settings, current_providers = self.config.raw_config()
         idx = next((i for i, p in enumerate(current_providers) if str(p.get("name", "")) == original_name), None)
@@ -280,11 +295,15 @@ class Engine:
         existing = current_providers[idx]
         next_providers = list(current_providers)
         next_providers[idx] = _merge_provider_secrets(provider, existing)
-        return self._apply_config(current_settings, next_providers)
+        return self._apply_config(current_settings, next_providers, expected_version=expected_version)
 
-    def toggle_provider(self, name: str, enabled: bool) -> dict[str, Any]:
+    def toggle_provider(
+        self, name: str, enabled: bool, *, expected_version: int | None = None
+    ) -> dict[str, Any]:
         """启停单个厂商账号。"""
         from .errors import NotFound
+
+        expected_version = self._validate_expected_version(expected_version)
 
         current_settings, current_providers = self.config.raw_config()
         idx = next((i for i, p in enumerate(current_providers) if str(p.get("name", "")) == name), None)
@@ -294,17 +313,19 @@ class Engine:
         updated = dict(next_providers[idx])
         updated["enabled"] = bool(enabled)
         next_providers[idx] = updated
-        return self._apply_config(current_settings, next_providers)
+        return self._apply_config(current_settings, next_providers, expected_version=expected_version)
 
-    def delete_provider(self, name: str) -> dict[str, Any]:
+    def delete_provider(self, name: str, *, expected_version: int | None = None) -> dict[str, Any]:
         """删除单个厂商账号。"""
         from .errors import NotFound
+
+        expected_version = self._validate_expected_version(expected_version)
 
         current_settings, current_providers = self.config.raw_config()
         next_providers = [p for p in current_providers if str(p.get("name", "")) != name]
         if len(next_providers) == len(current_providers):
             raise NotFound(f"账号 {name} 不存在")
-        return self._apply_config(current_settings, next_providers)
+        return self._apply_config(current_settings, next_providers, expected_version=expected_version)
 
     def reload_config(self) -> dict[str, Any]:
         """显式触发一次配置重载并返回最新快照。"""

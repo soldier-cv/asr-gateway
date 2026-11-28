@@ -52,6 +52,19 @@ class UsageRecord(Base):
     __table_args__ = (Index("idx_usage_provider_biz_month", "provider", "biz", "billing_month"),)
 
 
+class Reservation(Base):
+    """跨进程共享的预占计数（令牌点数 / 厂商额度 / 实时并发 / 登录失败）。
+
+    key 采用命名空间前缀区分用途，数据库级原子写入保证多实例下护栏不失效。
+    """
+
+    __tablename__ = "reservations"
+
+    key = Column(String(160), primary_key=True)
+    amount = Column(Float, nullable=False, default=0.0)
+    updated_at = Column(BigInteger, nullable=False)
+
+
 class RemoteCalibration(Base):
     __tablename__ = "remote_calibration"
 
@@ -230,6 +243,7 @@ __all__ = [
     "AdminUser",
     "AdminSession",
     "AuditLog",
+    "Reservation",
     "normalize_database_url",
     "create_db_engine",
     "database_url_from_env",

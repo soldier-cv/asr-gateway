@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+### Added
+- 预占计数从进程内存迁到数据库 `reservations` 表（事务化原子写入）：令牌点数、厂商额度、实时并发与登录失败锁定在多 worker / 多实例间共享，护栏不再被副本数放大。新增 Alembic 迁移 `b8c4e1f3a2d7`。
+- Provider CRUD（新增/编辑/启停/删除）全部支持 `expected_version` 乐观锁；版本校验与写入在同一数据库事务完成，不再有 TOCTOU。前端同步传递并更新版本号。
+- 新增迁移 `c1d2e3f4a5b6` 删除 `audit_log.created_at` 的重复索引。
+
+### Fixed
+- httpx 客户端生命周期改为带引用计数的 `AsyncClientHolder`：热重载只在在途请求结束后关闭旧客户端，无运行循环时也能同步关闭，关闭任务统一等待，杜绝泄漏与误掐在途连接。腾讯 SDK 底层 `requests.Session` 在适配器退役时显式关闭。
+- 配置读取与版本号在同一会话快照中读取，避免读到旧配置却记下新版本号。
+- 腾讯实时识别最终帧用已收到的稳态文本回填 `FINAL.text`；MP3 探测补齐 MPEG2 Layer I 码率表并修正 MPEG2.5 采样率映射；对账间隔下限收紧到 24 小时，与文档一致。
+
 ### Fixed
 - 全新安装的账号池不再预置 `tencent-acc1` / `tencent-acc2` / `local-sensevoice` 三个样例账号：仓库内置的 `providers.yaml` 与 `asr_gateway/defaults.py` 默认种子均改为空账号池，云厂商密钥不再要求从 env 读取。账号与密钥一律由用户在控制台「提供商账号」页填写并落库；旧的 `secrets: env` / `env:前缀` / 文件引用仅为兼容已有部署保留。
 - 双平面隔离补齐最后一个缺口：`/admin/api/login` 与 `/admin/api/logout` 也会拒绝携带数据面令牌的请求（此前只有挂 `require_admin` 的端点拦）。新增 `ASR_TRUSTED_PROXY_COUNT`：反向代理部署按 `X-Forwarded-For` 取真实客户端 IP 做登录锁定与审计，避免任一攻击者借共享代理 IP 锁死全部管理员。

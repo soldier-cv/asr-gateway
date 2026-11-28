@@ -92,7 +92,9 @@ class Reconciler:
         """后台对账循环。每轮动态读取配置中的对账间隔，支持热更新。"""
         while not self._stop.is_set():
             settings = self.config.snapshot().settings
-            interval = max(300.0, float(settings.reconcile.interval_hours) * 3600.0)
+            # 远端对账有小时级延迟且非计费但耗配额，文档承诺「每天最多一次」，
+            # 下限按 24h 收紧（配置更小值也按 24h 执行）。
+            interval = max(24.0, float(settings.reconcile.interval_hours)) * 3600.0
             self._interval_hours = float(settings.reconcile.interval_hours)
             try:
                 await self.run_once()

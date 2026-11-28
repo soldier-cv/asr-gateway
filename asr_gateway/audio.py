@@ -211,6 +211,7 @@ _MP3_BITRATE_TABLE: Final[dict[tuple[int, int], list[int]]] = {
     (1, 3): [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
     (2, 1): [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
     (2, 2): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    (2, 3): [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
 }
 _MP3_SAMPLE_RATES: Final[dict[int, list[int]]] = {
     1: [44100, 48000, 32000],
@@ -243,7 +244,8 @@ def _probe_mp3(data: bytes, size: int) -> AudioInfo | None:
         layer = 4 - layer_bits  # 1/2/3
         table = _MP3_BITRATE_TABLE.get((version_group, layer)) or _MP3_BITRATE_TABLE[(2, 2)]
         bitrate_kbps = table[bitrate_idx]
-        rates = _MP3_SAMPLE_RATES[3 if version_bits == 3 else (2 if version_bits == 2 else 1)]
+        # 0=MPEG2.5 / 2=MPEG2 / 3=MPEG1（version_bits==1 是保留值，前面已跳过）
+        rates = _MP3_SAMPLE_RATES[3 if version_bits == 3 else (2 if version_bits == 2 else 3)]
         sample_rate = rates[sr_idx]
         if bitrate_kbps <= 0:
             return None

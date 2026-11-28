@@ -184,7 +184,9 @@ def test_stream_non_provider_error_releases_quota_reservation(tmp_path):
     ws = FakeWebSocket([_frame_text({"type": "start"})])
     run(engine.service.stream(ws))
     assert ws.sent[-1]["type"] == "error"
-    assert engine.quota._inflight == {}, engine.quota._inflight
+    spec = engine.snapshot().find("tencent-acc1")
+    assert spec is not None
+    assert engine.quota.remaining(spec, "stream").inflight_base == 0
 
 
 def test_stream_all_accounts_unavailable(tmp_path):

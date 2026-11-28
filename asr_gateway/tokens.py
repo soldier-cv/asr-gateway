@@ -289,10 +289,23 @@ class TokenService:
         self._billing = billing if billing is not None else (lambda: TokenBilling())
         self._reserve_seconds = reserve_seconds if reserve_seconds is not None else (lambda: 60.0)
         self.env_name = normalize_token_env(env_name if env_name is not None else os.environ.get(ENV_TOKEN_ENV))
-        self._inflight: dict[int, float] = {}
-        self._streams: dict[int, int] = {}
-        self._lock = threading.RLock()
+        # 预占与并发计数存数据库，多 worker / 多实例共享同一份护栏。
         self._writer = LastUsedWriter(store)
+
+    @staticmethod
+    def _points_key(token_id: int, month: str) -> str:
+        return f"token:{token_id}:points:{month}"
+
+    @staticmethod
+    def _stream_key(token_id: int) -> str:
+        return f"token:{token_id}:stream"
+
+    def _inflight_for(self, token_id: int, month: str | None = None) -> float:
+        month = month or quota_mod.current_billing_month()
+        return self.store.reservation_amount(self._points_key(token_id, month))
+
+    def _active_streams(self, token_id: int) -> int:
+        return int(self.store.reservation_amount(self._stream_key(token_id)))
 
     def close(self) -> None:
         self._writer.close()
@@ -453,30 +466,18 @@ class TokenService:
     ) -> None:
         """按计价规则把真实用量换算成点数入账。一次调用一条流水，amount 即点数。"""
         points = self._billing().points_for(capability, seconds=seconds)
-        with self._lock:
-            if points > 0:
-                self.store.add_token_usage(token_id, capability, month, points)
-            remaining = max(0.0, float(self._inflight.get(token_id, 0.0)) - float(reserved_points))
-            if remaining <= 0.0:
-                self._inflight.pop(token_id, None)
-            else:
-                self._inflight[token_id] = remaining
+        self.store.release_and_record_token_usage(
+            key=self._points_key(token_id, month), need=reserved_points,
+            token_id=token_id, capability=capability, billing_month=month, points=points,
+        )
 
     def release_usage(self, token_id: int, reserved_points: float = 1.0) -> None:
-        with self._lock:
-            current = float(self._inflight.get(token_id, 0.0)) - float(reserved_points)
-            if current <= 0:
-                self._inflight.pop(token_id, None)
-            else:
-                self._inflight[token_id] = current
+        self.store.release_reservation(
+            key=self._points_key(token_id, quota_mod.current_billing_month()), need=reserved_points
+        )
 
     def release_stream(self, token_id: int) -> None:
-        with self._lock:
-            current = self._streams.get(token_id, 0) - 1
-            if current <= 0:
-                self._streams.pop(token_id, None)
-            else:
-                self._streams[token_id] = current
+        self.store.release_reservation(key=self._stream_key(token_id), need=1.0)
 
     def usage_view(self) -> dict[str, Any]:
         month = quota_mod.current_billing_month()
@@ -528,9 +529,8 @@ class TokenService:
         return self._present_row(row, used, quota_mod.next_reset_date())
 
     def _present_row(self, row: dict[str, Any], used_amount: float, reset: str) -> dict[str, Any]:
-        with self._lock:
-            inflight = float(self._inflight.get(row["id"], 0.0))
-            active = int(self._streams.get(row["id"], 0))
+        inflight = self._inflight_for(row["id"])
+        active = self._active_streams(row["id"])
         used = float(used_amount)
         limit = row["monthly_limit"]
         unlimited = limit is None
@@ -557,8 +557,7 @@ class TokenService:
     def _account_snapshot(self, row: dict[str, Any]) -> tuple[float, float | None, str, str]:
         month = quota_mod.current_billing_month()
         used = float(self.store.token_used(row["id"], month))
-        with self._lock:
-            inflight = float(self._inflight.get(row["id"], 0.0))
+        inflight = self._inflight_for(row["id"], month)
         reset = quota_mod.next_reset_date()
         limit = row["monthly_limit"]
         if limit is None:
@@ -582,40 +581,30 @@ class TokenService:
 
     def _reserve(self, row: dict[str, Any], need: float) -> None:
         limit = row["monthly_limit"]
-        with self._lock:
-            used = float(self.store.token_used(row["id"], quota_mod.current_billing_month()))
-            inflight = float(self._inflight.get(row["id"], 0.0))
-            if limit is not None and used + inflight + need > float(limit):
-                reset = quota_mod.next_reset_date()
-                remaining = max(0.0, float(limit) - used - inflight)
-                raise QuotaExceeded(
-                    f"令牌月度额度已用尽：已用 {used:g} 点，上限 {float(limit):g} 点，"
-                    f"本次预计需 {need:g} 点，剩余 {remaining:g} 点，"
-                    f"重置日 {reset}。此限制在令牌上，不会切换厂商账号。"
-                )
-            self._inflight[row["id"]] = inflight + need
+        month = quota_mod.current_billing_month()
+        used = float(self.store.token_used(row["id"], month))
+        inflight = self._inflight_for(row["id"], month)
+        available = None if limit is None else max(0.0, float(limit) - used - inflight)
+        if not self.store.try_reserve(
+            key=self._points_key(row["id"], month), need=need, available=available
+        ):
+            reset = quota_mod.next_reset_date()
+            remaining = max(0.0, float(limit) - used - inflight) if limit is not None else 0.0
+            raise QuotaExceeded(
+                f"令牌月度额度已用尽：已用 {used:g} 点，上限 {float(limit):g} 点，"
+                f"本次预计需 {need:g} 点，剩余 {remaining:g} 点，"
+                f"重置日 {reset}。此限制在令牌上，不会切换厂商账号。"
+            )
 
     def _acquire_stream(self, row: dict[str, Any]) -> None:
         limit = int(row["max_concurrent_stream"])
-        with self._lock:
-            active = int(self._streams.get(row["id"], 0))
-            if active >= limit:
-                used, _remaining, remaining_text, reset = self._account_snapshot_locked(row)
-                raise ConcurrentLimit(
-                    f"实时并发已达上限：当前 {active} 路，上限 {limit} 路，剩余并发 0。"
-                    f"请结束已有会话后再试。重置日 {reset}。本月已用 {used:g} 点，剩余 {remaining_text}。"
-                )
-            self._streams[row["id"]] = active + 1
-
-    def _account_snapshot_locked(self, row: dict[str, Any]) -> tuple[float, float | None, str, str]:
-        """调用方已持有 self._lock。"""
-        month = quota_mod.current_billing_month()
-        used = float(self.store.token_used(row["id"], month))
-        inflight = float(self._inflight.get(row["id"], 0.0))
-        reset = quota_mod.next_reset_date()
-        limit = row["monthly_limit"]
-        if limit is None:
-            return used, None, "不限", reset
-        remaining = max(0.0, float(limit) - used - inflight)
-        return used, remaining, f"{remaining:g} 点", reset
+        active = self._active_streams(row["id"])
+        if not self.store.try_reserve(
+            key=self._stream_key(row["id"]), need=1.0, available=float(limit - active)
+        ):
+            used, _remaining, remaining_text, reset = self._account_snapshot(row)
+            raise ConcurrentLimit(
+                f"实时并发已达上限：当前 {active} 路，上限 {limit} 路，剩余并发 0。"
+                f"请结束已有会话后再试。重置日 {reset}。本月已用 {used:g} 点，剩余 {remaining_text}。"
+            )
 

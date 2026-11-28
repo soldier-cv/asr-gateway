@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from typing import Any
@@ -28,6 +27,7 @@ from ..config import ProviderSpec, Settings
 from ..errors import ErrorCode, ProviderError, ProviderTimeout
 from .base import (
     ASRProvider,
+    AsyncClientHolder,
     AudioInput,
     StreamConfig,
     StreamEvent,
@@ -49,12 +49,16 @@ class LocalProvider(ASRProvider):
             "https://", "wss://", 1
         ) + "/asr/stream"
         self.model = str(spec.option("model", "sensevoice"))
-        self._client: Any | None = None
+        self._holder = AsyncClientHolder(
+            lambda: net.local_http_client(timeout=self.settings.request_timeout_seconds)
+        )
 
     def _http(self) -> Any:
-        if self._client is None:
-            self._client = net.local_http_client(timeout=self.settings.request_timeout_seconds)
-        return self._client
+        return self._holder.acquire()
+
+    async def _post(self, url: str, **kwargs: Any) -> Any:
+        async with self._holder.use() as client:
+            return await client.post(url, **kwargs)
 
     async def transcribe_short(self, audio: AudioInput) -> TranscriptResult:
         data = audio.require_data()
@@ -65,7 +69,7 @@ class LocalProvider(ASRProvider):
         if audio.sample_rate:
             form["sample_rate"] = str(audio.sample_rate)
         try:
-            resp = await self._http().post(f"{self.base_url}/v1/audio/transcriptions", files=files, data=form)
+            resp = await self._post(f"{self.base_url}/v1/audio/transcriptions", files=files, data=form)
         except Exception as exc:  # noqa: BLE001 - 连不上/超时
             # 本地服务不在线是常态（正在下线中），标记可 failover，由路由器决定下一步
             raise ProviderError(
@@ -125,28 +129,10 @@ class LocalProvider(ASRProvider):
         return {**base, "ok": True, "detail": f"本地服务连通正常（{self.base_url}，HTTP {resp.status_code}）"}
 
     def close_sync(self) -> None:
-        client = self._client
-        self._client = None
-        if client is None:
-            return
-        aclose = getattr(client, "aclose", None)
-        if callable(aclose):
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            loop.create_task(aclose())
-            return
-        close = getattr(client, "close", None)
-        if callable(close):
-            close()
+        self._holder.retire_sync()
 
     async def aclose(self) -> None:
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            finally:
-                self._client = None
+        await self._holder.retire()
 
 
 class LocalStreamSession(StreamSession):

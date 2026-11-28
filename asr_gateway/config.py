@@ -580,7 +580,12 @@ class ConfigManager:
         providers_raw: list[dict[str, Any]] | None = None
         source = str(self.path)
 
-        raw = self._raw_from_db()
+        raw: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        raw_version = 0
+        if self.store is not None:
+            with_version = self.store.load_config_with_version()
+            if with_version is not None:
+                raw, raw_version = (with_version[0], with_version[1]), with_version[2]
         db_source = self.store.config_source() if self.store is not None else "file"
 
         # 1) 文件 mtime 变化 → 仅当库里还没有配置、或配置来源是 file 时重新导入。
@@ -591,14 +596,16 @@ class ConfigManager:
         if self.store is not None and self.path.is_file() and file_changed and (raw is None or db_source != "page"):
             try:
                 if self._seed_db_from_file():
-                    raw = self._raw_from_db()
+                    with_version = self.store.load_config_with_version()
+                    if with_version is not None:
+                        raw, raw_version = (with_version[0], with_version[1]), with_version[2]
             except ConfigError:
                 raise  # 让 maybe_reload 捕获并保留旧配置
 
         # 2) 从库读取权威配置
         if raw is not None and raw[0] is not None:
             settings_raw, providers_raw = raw
-            self._config_version = self.store.config_version()
+            self._config_version = raw_version
         elif self.path.is_file():
             # 无库（如离线 parse 单测）：直接从文件解析
             text = self.path.read_text(encoding="utf-8")
@@ -676,14 +683,19 @@ class ConfigManager:
             self._force_reload = True
 
     # -- 页面配置写入 -------------------------------------------------------
-    def save_raw_config(self, settings_raw: dict[str, Any], providers_raw: list[dict[str, Any]]) -> PoolConfig:
-        """页面保存配置：先严格校验，再落库，再立即生效。返回新的 PoolConfig。"""
+    def save_raw_config(
+        self, settings_raw: dict[str, Any], providers_raw: list[dict[str, Any]], *,
+        expected_version: int | None = None,
+    ) -> PoolConfig:
+        """页面保存配置：先严格校验，再原子落库（含乐观锁），再立即生效。"""
         with self._lock:
             if self.store is None:
                 raise ConfigError("当前无数据库存储，无法保存配置")
             # 先校验（失败不落库）
             pool = self._parse_raw(settings_raw, providers_raw, source=str(self.path))
-            self.store.save_config(settings_raw, providers_raw, source="page")
+            self.store.save_config(
+                settings_raw, providers_raw, source="page", expected_version=expected_version
+            )
             self._config_version = self.store.config_version()
             self._revision += 1
             result = PoolConfig(

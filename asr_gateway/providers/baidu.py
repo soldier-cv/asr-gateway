@@ -44,6 +44,7 @@ from ..errors import (
 )
 from .base import (
     ASRProvider,
+    AsyncClientHolder,
     AudioInput,
     StreamConfig,
     StreamEvent,
@@ -110,40 +111,25 @@ class BaiduProvider(ASRProvider):
         self.dev_pid_short = int(spec.option("dev_pid_short", 1537))
         self.dev_pid_stream = int(spec.option("dev_pid_stream", 15372))
         self.cuid = str(spec.option("cuid", "asr-gateway"))
-        self._client: Any | None = None
+        self._holder = AsyncClientHolder(
+            lambda: net.baidu_http_client(timeout=self.settings.request_timeout_seconds)
+        )
         self._token: str | None = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
 
     def _http(self) -> Any:
-        if self._client is None:
-            self._client = net.baidu_http_client(timeout=self.settings.request_timeout_seconds)
-        return self._client
+        return self._holder.acquire()
+
+    async def _post(self, url: str, **kwargs: Any) -> Any:
+        async with self._holder.use() as client:
+            return await client.post(url, **kwargs)
 
     def close_sync(self) -> None:
-        client = self._client
-        self._client = None
-        if client is None:
-            return
-        # httpx.AsyncClient 只有异步 aclose()；若当前线程存在运行中的事件循环，异步调度关闭。
-        aclose = getattr(client, "aclose", None)
-        if callable(aclose):
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            loop.create_task(aclose())
-            return
-        close = getattr(client, "close", None)
-        if callable(close):
-            close()
+        self._holder.retire_sync()
 
     async def aclose(self) -> None:
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            finally:
-                self._client = None
+        await self._holder.retire()
 
     # -- 鉴权 ---------------------------------------------------------------
     async def _access_token(self) -> str:
@@ -160,7 +146,7 @@ class BaiduProvider(ASRProvider):
             if self._token and now < self._token_expires_at:
                 return self._token
             try:
-                resp = await self._http().post(
+                resp = await self._post(
                     self.token_url,
                     params={
                         "grant_type": "client_credentials",
@@ -230,7 +216,7 @@ class BaiduProvider(ASRProvider):
         if fmt in ("pcm", "wav"):
             body = self._wav_to_pcm(data) if fmt == "wav" else data
             try:
-                resp = await self._http().post(
+                resp = await self._post(
                     self.short_url,
                     params=params,
                     content=body,
@@ -247,7 +233,7 @@ class BaiduProvider(ASRProvider):
             payload.update(format=fmt, rate=rate, channel=1,
                            speech=base64.b64encode(data).decode("ascii"), len=len(data))
             try:
-                resp = await self._http().post(self.short_url, json=payload)
+                resp = await self._post(self.short_url, json=payload)
             except Exception as exc:  # noqa: BLE001
                 raise ProviderTimeout(
                     f"百度短语音识别请求失败：{exc}",

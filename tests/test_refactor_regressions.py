@@ -147,18 +147,23 @@ def test_async_client_close_sync_does_not_crash():
     lp = LocalProvider(local_spec, settings)
     bp._http()
     lp._http()
-    assert isinstance(bp._client, httpx.AsyncClient)
-    assert isinstance(lp._client, httpx.AsyncClient)
+    assert isinstance(bp._holder._client, httpx.AsyncClient)
+    assert isinstance(lp._holder._client, httpx.AsyncClient)
+    # 归还借用计数，否则 close_sync 会等待在途请求结束才真正关闭
+    bp._holder.release()
+    lp._holder.release()
 
     # 无论在同步环境还是运行中的事件循环内调用，都不应抛出 AttributeError
     bp.close_sync()
     lp.close_sync()
-    assert bp._client is None
-    assert lp._client is None
+    assert bp._holder._client is None
+    assert lp._holder._client is None
 
     async def inside_loop():
         bp._http()
         lp._http()
+        bp._holder.release()
+        lp._holder.release()
         bp.close_sync()
         lp.close_sync()
         await asyncio.sleep(0)

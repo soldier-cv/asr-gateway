@@ -11,13 +11,95 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from ..config import ProviderSpec
 from ..errors import ErrorCode, ProviderError
+
+
+class AsyncClientHolder:
+    """异步 HTTP 客户端的生命周期管理。
+
+    热重载关闭旧实例时，可能还有在途请求正在使用它。这里用「借出计数 + 退休标记」
+    延迟到最后一个在途请求结束才真正关闭，避免把在途连接掐断；关闭任务统一登记，
+    aclose() 会等待它们完成，杜绝 fire-and-forget 泄漏。
+    """
+
+    def __init__(self, factory: Callable[[], Any]) -> None:
+        self._factory = factory
+        self._client: Any = None
+        self._active = 0
+        self._retired = False
+        self._closing: set[asyncio.Task[Any]] = set()
+
+    def acquire(self) -> Any:
+        if self._client is None:
+            self._client = self._factory()
+        self._active += 1
+        return self._client
+
+    def release(self) -> None:
+        self._active = max(0, self._active - 1)
+        if self._active == 0 and self._retired:
+            self._close_now()
+
+    @asynccontextmanager
+    async def use(self) -> AsyncIterator[Any]:
+        client = self.acquire()
+        try:
+            yield client
+        finally:
+            self.release()
+
+    def retire_sync(self) -> None:
+        self._retired = True
+        if self._active == 0:
+            self._close_now()
+
+    async def retire(self) -> None:
+        self._retired = True
+        if self._active == 0:
+            await self._close_async()
+        else:
+            for task in list(self._closing):
+                await task
+
+    def _close_now(self) -> None:
+        client, self._client = self._client, None
+        if client is None:
+            return
+        aclose = getattr(client, "aclose", None)
+        if not callable(aclose):
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(aclose())  # 无运行循环：独立 loop 关闭，绝不静默泄漏
+            return
+        task = loop.create_task(aclose())
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    async def _close_async(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            else:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+        for task in list(self._closing):
+            await task
 
 
 class Capability(StrEnum):

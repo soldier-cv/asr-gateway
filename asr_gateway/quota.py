@@ -85,6 +85,7 @@ class Reservation:
     quota: QuotaSpec
     month: str
     reserved_base: float
+    key: str = ""
     committed: bool = False
     released: bool = False
 
@@ -93,8 +94,6 @@ class QuotaManager:
     def __init__(self, store: Store, config: ConfigManager) -> None:
         self.store = store
         self.config = config
-        self._inflight: dict[tuple[str, str], float] = {}
-        self._lock = asyncio.Lock()
 
     # -- 计量 ---------------------------------------------------------------
     def usage_base(self, provider: str, biz: str, month: str | None = None) -> float:
@@ -106,8 +105,13 @@ class QuotaManager:
             return max(local, float(cal["amount"]))
         return local
 
-    def _inflight_for(self, provider: str, biz: str) -> float:
-        return self._inflight.get((provider, biz), 0.0)
+    @staticmethod
+    def _reservation_key(provider: str, biz: str, month: str) -> str:
+        return f"provider:{provider}:{biz}:{month}"
+
+    def _inflight_for(self, provider: str, biz: str, month: str | None = None) -> float:
+        month = month or current_billing_month()
+        return self.store.reservation_amount(self._reservation_key(provider, biz, month))
 
     def remaining(self, spec: ProviderSpec, biz: str, *, month: str | None = None) -> Remaining:
         quota = spec.quota_for(biz)
@@ -124,7 +128,7 @@ class QuotaManager:
             unlimited=quota.unlimited or quota.monthly_base is None,
             limit_base=quota.monthly_base,
             used_base=self.usage_base(spec.name, biz, month),
-            inflight_base=self._inflight_for(spec.name, biz),
+            inflight_base=self._inflight_for(spec.name, biz, month),
         )
 
     # -- 预占 / 记账 --------------------------------------------------------
@@ -135,17 +139,19 @@ class QuotaManager:
             return None
         month = current_billing_month()
         need = self._need_base(quota, estimate_base)
-        async with self._lock:
-            rem = self.remaining(spec, biz, month=month)
-            if not rem.unlimited:
-                available = rem.remaining_base or 0.0
-                # 剩余不足一个最小计量单位（1 次 / 1 秒）时一律拒绝，绝不按零头预占。
-                # need 大于剩余时按剩余占满（保守估算），真实时长在 commit 时按实际入账。
-                if available < 1.0:
-                    return None
-                need = min(need, available)
-            self._inflight[(spec.name, biz)] = self._inflight.get((spec.name, biz), 0.0) + need
-        return Reservation(provider=spec.name, biz=biz, quota=quota, month=month, reserved_base=need)
+        rem = self.remaining(spec, biz, month=month)
+        available = None if rem.unlimited else (rem.remaining_base or 0.0)
+        # 剩余不足一个最小计量单位（1 次 / 1 秒）时一律拒绝，绝不按零头预占。
+        if available is not None and available < 1.0:
+            return None
+        need = min(need, available) if available is not None else need
+        key = self._reservation_key(spec.name, biz, month)
+        if not self.store.try_reserve(key=key, need=need, available=available):
+            return None
+        return Reservation(
+            provider=spec.name, biz=biz, quota=quota, month=month,
+            reserved_base=need, key=key,
+        )
 
     @staticmethod
     def _need_base(quota: QuotaSpec, estimate_base: float) -> float:
@@ -159,9 +165,12 @@ class QuotaManager:
         amount = float(actual_base)
         if reservation.quota.unit == "count":
             amount = max(1.0, amount)  # 按次：成功调用至少记 1 次
-        # 先落库再清预占：DB 写失败时预占仍可释放，不会永久漏记已发生的厂商用量。
+        # 释放预占与登记用量在同一数据库事务里完成；失败时回滚并归还预占，
+        # 既不会漏记已发生的厂商用量，也不会把预占永久卡死。
         try:
-            self.store.record_usage(
+            self.store.release_and_record_usage(
+                key=reservation.key,
+                need=reservation.reserved_base,
                 provider=reservation.provider,
                 biz=reservation.biz,
                 billing_month=reservation.month,
@@ -173,26 +182,13 @@ class QuotaManager:
         except Exception:
             await self.release(reservation)
             raise
-        async with self._lock:
-            key = (reservation.provider, reservation.biz)
-            remaining = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
-            if remaining <= 0.0:
-                self._inflight.pop(key, None)
-            else:
-                self._inflight[key] = remaining
-            reservation.committed = True
+        reservation.committed = True
 
     async def release(self, reservation: Reservation) -> None:
-        async with self._lock:
-            if reservation.committed or reservation.released:
-                return
-            reservation.released = True
-            key = (reservation.provider, reservation.biz)
-            remaining = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
-            if remaining <= 0.0:
-                self._inflight.pop(key, None)
-            else:
-                self._inflight[key] = remaining
+        if reservation.committed or reservation.released:
+            return
+        reservation.released = True
+        self.store.release_reservation(key=reservation.key, need=reservation.reserved_base)
 
     # -- 对外报表 -----------------------------------------------------------
     def report(self, *, now: datetime | None = None) -> dict[str, Any]:

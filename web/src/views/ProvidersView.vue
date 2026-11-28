@@ -457,6 +457,7 @@ const unitOptions = [
 ]
 
 const rows = ref([])
+const configVersion = ref(0)
 const loading = ref(false)
 const reloading = ref(false)
 const busy = reactive({})
@@ -661,6 +662,7 @@ async function load() {
   try {
     const cfg = await get('/admin/api/config')
     rows.value = cfg.providers || []
+    configVersion.value = cfg.config_version || 0
   } catch (err) {
     error.value = err.message
   } finally {
@@ -716,7 +718,7 @@ async function commit() {
 
   saving.value = true
   try {
-    const payload = buildPayload()
+    const payload = { ...buildPayload(), expected_version: configVersion.value }
     let res
     if (editing.value) {
       res = await put(`/admin/api/providers/${encodeURIComponent(editing.value.name)}`, payload)
@@ -724,6 +726,7 @@ async function commit() {
       res = await post('/admin/api/providers', payload)
     }
     rows.value = res.providers || []
+    configVersion.value = res.config_version || configVersion.value
     drawerOpen.value = false
     notify(editing.value ? `账号「${payload.name}」已更新并生效` : `账号「${payload.name}」已新增并生效`, 'success')
     if (refreshShellHealth) refreshShellHealth()
@@ -737,8 +740,12 @@ async function commit() {
 async function toggleEnabled(p, nextVal) {
   busy[p.name] = 'toggle'
   try {
-    const res = await patch(`/admin/api/providers/${encodeURIComponent(p.name)}/enabled`, { enabled: nextVal })
+    const res = await patch(
+      `/admin/api/providers/${encodeURIComponent(p.name)}/enabled`,
+      { enabled: nextVal, expected_version: configVersion.value },
+    )
     rows.value = res.providers || []
+    configVersion.value = res.config_version || configVersion.value
     notify(`账号「${p.name}」已${nextVal ? '启用' : '停用'}`, 'success')
     if (refreshShellHealth) refreshShellHealth()
   } catch (err) {
@@ -762,8 +769,11 @@ async function confirmDelete() {
   deleteBusy.value = true
   try {
     const name = deleteTarget.value.name
-    const res = await del(`/admin/api/providers/${encodeURIComponent(name)}`)
+    const res = await del(
+      `/admin/api/providers/${encodeURIComponent(name)}?expected_version=${configVersion.value}`
+    )
     rows.value = res.providers || []
+    configVersion.value = res.config_version || configVersion.value
     deleteOpen.value = false
     deleteTarget.value = null
     if (testResult.value && testResult.value.provider === name) testResult.value = null

@@ -739,7 +739,8 @@ def create_app(
             raise BadRequest("请求体不是合法 JSON") from exc
         if not isinstance(body, dict):
             raise BadRequest("请求体必须是 JSON 对象")
-        result = engine.create_provider(body)
+        payload = {k: v for k, v in body.items() if k != "expected_version"}
+        result = engine.create_provider(payload, expected_version=body.get("expected_version"))
         _audit(
             request, engine, "provider.create",
             target=str(body.get("name", "")),
@@ -757,7 +758,8 @@ def create_app(
             raise BadRequest("请求体不是合法 JSON") from exc
         if not isinstance(body, dict):
             raise BadRequest("请求体必须是 JSON 对象")
-        result = engine.update_provider(name, body)
+        payload = {k: v for k, v in body.items() if k != "expected_version"}
+        result = engine.update_provider(name, payload, expected_version=body.get("expected_version"))
         _audit(
             request, engine, "provider.update",
             target=str(body.get("name", name)),
@@ -775,7 +777,9 @@ def create_app(
             raise BadRequest("请求体不是合法 JSON") from exc
         if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
             raise BadRequest("必须提供布尔字段 enabled")
-        result = engine.toggle_provider(name, body["enabled"])
+        result = engine.toggle_provider(
+            name, body["enabled"], expected_version=body.get("expected_version")
+        )
         _audit(
             request, engine, "provider.toggle",
             target=name,
@@ -785,9 +789,10 @@ def create_app(
 
     @app.delete("/admin/api/providers/{name}")
     async def delete_provider(
-        name: str, request: Request, engine: Engine = Depends(require_admin)
+        name: str, request: Request, expected_version: int | None = None,
+        engine: Engine = Depends(require_admin),
     ) -> dict[str, Any]:
-        result = engine.delete_provider(name)
+        result = engine.delete_provider(name, expected_version=expected_version)
         _audit(request, engine, "provider.delete", target=name)
         return result
 

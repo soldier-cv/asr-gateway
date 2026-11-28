@@ -450,11 +450,25 @@ class TencentProvider(ASRProvider):
             }
         return {**base, "detail": f"配置与密钥校验通过（地域 {self.region}，未发起计费调用）"}
 
+    @staticmethod
+    def _close_sdk_client(client: Any) -> None:
+        """关闭腾讯 SDK 底层 requests.Session，避免热重载反复改配置累积连接。"""
+        try:
+            session = getattr(getattr(getattr(client, "request", None), "conn", None), "_session", None)
+            if session is not None and callable(getattr(session, "close", None)):
+                session.close()
+        except Exception:  # noqa: BLE001 - 关闭失败不能影响主流程
+            logger.debug("关闭腾讯 SDK 会话失败", exc_info=True)
+
     def close_sync(self) -> None:
-        self._client = None
+        client, self._client = self._client, None
+        if client is not None:
+            self._close_sdk_client(client)
 
     async def aclose(self) -> None:
-        self._client = None
+        client, self._client = self._client, None
+        if client is not None:
+            await asyncio.to_thread(self._close_sdk_client, client)
 
 
 def _extract_http_status(code: str, message: str) -> int | None:
@@ -493,6 +507,7 @@ class TencentStreamSession(StreamSession):
         self._ws: Any = None
         self._closed = False
         self._final_sent = False
+        self._texts: list[str] = []
         self._recv_timeout = max(15.0, float(provider.settings.stream_idle_timeout_seconds) * 2)
         self.bytes_sent = 0
 
@@ -582,7 +597,8 @@ class TencentStreamSession(StreamSession):
         result = payload.get("result") or {}
         if payload.get("final"):
             self._final_sent = True
-            text = str(result.get("voice_text_str", "") or "")
+            # 官方结束帧只有 code/final，不带 result；用已收到的稳态文本回填 FINAL.text。
+            text = str(result.get("voice_text_str", "") or "") or "".join(self._texts)
             return StreamEvent(
                 type=StreamEventType.FINAL,
                 text=text,
@@ -593,6 +609,8 @@ class TencentStreamSession(StreamSession):
             return StreamEvent(type=StreamEventType.PARTIAL, text="", index=0)
         slice_type = int(result.get("slice_type", 1) or 1)
         text = str(result.get("voice_text_str", "") or "")
+        if slice_type == 2 and text:
+            self._texts.append(text)
         return StreamEvent(
             type=StreamEventType.SEGMENT if slice_type == 2 else StreamEventType.PARTIAL,
             text=text,

@@ -25,6 +25,7 @@ from .orm import (
     ConfigMeta,
     ProviderConfig,
     RemoteCalibration,
+    Reservation,
     Setting,
     Token,
     TokenUsage,
@@ -33,6 +34,14 @@ from .orm import (
     database_url_from_env,
     normalize_database_url,
 )
+
+
+class ConfigVersionConflict(Exception):
+    """配置版本不匹配（乐观锁）。由 engine 层转成 409 Conflict。"""
+
+    def __init__(self, current: int) -> None:
+        self.current = current
+        super().__init__(f"配置已被其他会话更新（当前版本 {current}）")
 
 
 def _encode_secrets_ref(value: Any) -> str | None:
@@ -143,6 +152,98 @@ class Store:
                 .group_by(UsageRecord.provider, UsageRecord.biz)
             ).all()
         return {(r[0], r[1]): float(r[2] or 0.0) for r in rows}
+
+    # -- 共享预占（跨进程）--------------------------------------------------
+    def reservation_amount(self, key: str) -> float:
+        with self._session() as s:
+            row = s.get(Reservation, key)
+            return float(row.amount) if row else 0.0
+
+    def try_reserve(self, *, key: str, need: float, available: float | None) -> bool:
+        """原子预占。available 是已扣除已用量的剩余额度；None 表示不限。
+
+        数据库级原子写入 + 进程锁，SQLite/PostgreSQL 下多实例共享同一份护栏。
+        """
+        need = float(need)
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            current = float(row.amount) if row else 0.0
+            if available is not None and current + need > float(available) + 1e-9:
+                return False
+            now = int(time.time())
+            if row is None:
+                s.add(Reservation(key=key, amount=need, updated_at=now))
+            else:
+                row.amount = current + need
+                row.updated_at = now
+            return True
+
+    def release_reservation(self, *, key: str, need: float) -> None:
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            if row is not None:
+                row.amount = max(0.0, float(row.amount) - float(need))
+                row.updated_at = int(time.time())
+
+    def release_and_record_usage(
+        self, *, key: str, need: float, provider: str, biz: str, billing_month: str,
+        unit: str, amount: float, duration_seconds: float | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        """释放预占并登记用量：同一事务，避免 DB 失败导致漏记或预占泄漏。"""
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            if row is not None:
+                row.amount = max(0.0, float(row.amount) - float(need))
+                row.updated_at = int(time.time())
+            if amount > 0:
+                s.add(UsageRecord(
+                    provider=provider, biz=biz, billing_month=billing_month, unit=unit,
+                    amount=float(amount), duration_seconds=duration_seconds,
+                    request_id=request_id, created_at=int(time.time()),
+                ))
+
+    def release_and_record_token_usage(
+        self, *, key: str, need: float, token_id: int, capability: str,
+        billing_month: str, points: float,
+    ) -> None:
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            if row is not None:
+                row.amount = max(0.0, float(row.amount) - float(need))
+                row.updated_at = int(time.time())
+            if points > 0:
+                s.add(TokenUsage(
+                    token_id=int(token_id), capability=capability,
+                    billing_month=billing_month, amount=float(points), created_at=int(time.time()),
+                ))
+
+    # -- 登录失败计数（跨进程共享）-----------------------------------------
+    def login_failure_state(self, key: str) -> tuple[int, float]:
+        """返回 (失败次数, 距最后一次失败的秒数)。"""
+        with self._session() as s:
+            row = s.get(Reservation, key)
+            if row is None:
+                return 0, 0.0
+            return int(row.amount), float(max(0, int(time.time()) - int(row.updated_at)))
+
+    def record_login_failure(self, key: str) -> int:
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            now = int(time.time())
+            if row is None:
+                s.add(Reservation(key=key, amount=1.0, updated_at=now))
+                return 1
+            count = int(row.amount) + 1
+            row.amount = float(count)
+            row.updated_at = now
+            return count
+
+    def clear_login_failures(self, key: str) -> None:
+        with self._lock, self._session() as s:
+            row = s.get(Reservation, key)
+            if row is not None:
+                s.delete(row)
 
     # -- 远端对账校准 -------------------------------------------------------
     def set_calibration(
@@ -422,11 +523,45 @@ class Store:
             ]
         return settings, providers
 
+    def load_config_with_version(
+        self,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], int] | None:
+        """配置与版本号在同一会话/快照中读取，避免读到旧配置却记下新版本。"""
+        with self._session() as s:
+            setting = s.get(Setting, "settings")
+            if setting is None:
+                return None
+            settings = json.loads(setting.value)
+            rows = s.execute(
+                select(ProviderConfig).order_by(ProviderConfig.position, ProviderConfig.name)
+            ).scalars().all()
+            providers = [
+                {
+                    "name": r.name,
+                    "type": r.type,
+                    "enabled": bool(r.enabled),
+                    "priority": int(r.priority),
+                    "weight": float(r.weight),
+                    "capabilities": json.loads(r.capabilities),
+                    "quota": json.loads(r.quota),
+                    "secrets": _decode_secrets_ref(r.secrets_ref),
+                    "options": json.loads(r.options),
+                }
+                for r in rows
+            ]
+            version_row = s.get(ConfigMeta, "revision")
+            version = int(version_row.value) if version_row is not None else 0
+        return settings, providers, version
+
     def save_config(
-        self, settings: dict[str, Any], providers: list[dict[str, Any]], *, source: str | None = None
+        self, settings: dict[str, Any], providers: list[dict[str, Any]], *,
+        source: str | None = None, expected_version: int | None = None,
     ) -> None:
-        """整体覆盖配置并自增版本号。source 一并写：配置内容与来源必须原子落库，
-        否则两步之间进程被杀会让页面保存的配置在下次启动被 providers.yaml 重新覆盖。"""
+        """整体覆盖配置并自增版本号。source 一并写：配置内容与来源必须原子落库。
+
+        expected_version 不为空时，版本校验与写入在同一事务/同一语句中完成（真正的乐观锁），
+        避免「先读后写」的 TOCTOU 让两个并发请求都通过校验。
+        """
         with self._lock, self._session() as s:
             s.execute(delete(ProviderConfig))
             s.merge(Setting(key="settings", value=json.dumps(settings, ensure_ascii=False)))
@@ -445,7 +580,23 @@ class Store:
                         options=json.dumps(dict(p.get("options", {})), ensure_ascii=False),
                     )
                 )
-            self._bump_version_locked(s)
+            if expected_version is None:
+                self._bump_version_locked(s)
+            else:
+                row = s.get(ConfigMeta, "revision")
+                current = int(row.value) if row is not None else 0
+                if int(expected_version) != current:
+                    raise ConfigVersionConflict(current)
+                if row is None:
+                    s.add(ConfigMeta(key="revision", value=1))
+                else:
+                    result = s.execute(
+                        update(ConfigMeta)
+                        .where(ConfigMeta.key == "revision", ConfigMeta.value == int(expected_version))
+                        .values(value=int(expected_version) + 1)
+                    )
+                    if result.rowcount == 0:
+                        raise ConfigVersionConflict(self.config_version())
             if source is not None:
                 src = s.get(ConfigMeta, "source")
                 value = 1 if source == "page" else 0

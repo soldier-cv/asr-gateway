@@ -16,7 +16,6 @@ import hmac
 import logging
 import os
 import secrets
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -74,8 +73,6 @@ class AdminService:
         self.store = store
         self.initial_password_path = Path(initial_password_path or "secrets/admin_initial_password")
         self.setup_token_path = Path(setup_token_path or "secrets/setup_token")
-        self._login_failures: dict[tuple[str, str], tuple[int, float]] = {}
-        self._login_lock = threading.Lock()
 
     # -- 首次初始化 ---------------------------------------------------------
     def bootstrap_if_empty(self) -> bool:
@@ -181,35 +178,25 @@ class AdminService:
 
     # -- 登录 / 会话 --------------------------------------------------------
     @staticmethod
-    def _login_key(username: str, ip: str | None) -> tuple[str, str]:
-        return (str(username), str(ip or "-"))
+    def _login_key(username: str, ip: str | None) -> str:
+        return f"login:{username}:{ip or '-'}"
 
     def login_lock_remaining(self, username: str, ip: str | None) -> float:
-        """剩余锁定时长（秒）；0 表示未锁定。"""
-        key = self._login_key(username, ip)
-        with self._login_lock:
-            count, until = self._login_failures.get(key, (0, 0.0))
-            now = time.time()
-            if until and until <= now:
-                self._login_failures.pop(key, None)
-                return 0.0
-            if count >= LOGIN_MAX_FAILURES and until > now:
-                return until - now
-            return 0.0
+        """剩余锁定时长（秒）；0 表示未锁定。计数存数据库，多实例共享。"""
+        count, age = self.store.login_failure_state(self._login_key(username, ip))
+        if count >= LOGIN_MAX_FAILURES and age < LOGIN_LOCK_SECONDS:
+            return float(LOGIN_LOCK_SECONDS - age)
+        return 0.0
 
     def _record_login_failure(self, username: str, ip: str | None) -> None:
         key = self._login_key(username, ip)
-        with self._login_lock:
-            count, until = self._login_failures.get(key, (0, 0.0))
-            now = time.time()
-            if until and until <= now:
-                count = 0
-            count += 1
-            self._login_failures[key] = (count, now + LOGIN_LOCK_SECONDS if count >= LOGIN_MAX_FAILURES else 0.0)
+        count, age = self.store.login_failure_state(key)
+        if age >= LOGIN_LOCK_SECONDS:
+            self.store.clear_login_failures(key)
+        self.store.record_login_failure(key)
 
     def _clear_login_failures(self, username: str, ip: str | None) -> None:
-        with self._login_lock:
-            self._login_failures.pop(self._login_key(username, ip), None)
+        self.store.clear_login_failures(self._login_key(username, ip))
 
     def authenticate(
         self, username: str, password: str, *, ip: str | None = None, apply_limit: bool = True

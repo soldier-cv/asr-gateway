@@ -51,7 +51,7 @@
                         local（8710 的 HTTP 与 WS）
 ```
 
-**多实例限制**：令牌点数预占、实时并发计数与登录失败锁定目前是进程内状态。单容器部署不受影响；若用同一 `DATABASE_URL` 起多个副本，这些护栏不跨进程守恒（实际放行量最多为副本数倍）。需要多实例时先引入分布式计数（Redis 或带行锁的预占表），否则请保持单 worker / 单副本。
+**多实例支持**：令牌点数预占、厂商额度预占、实时并发计数与登录失败锁定都落在数据库的 `reservations` 表，以事务化原子写入共享护栏。只要副本连接同一个 `DATABASE_URL`，多 worker / 多实例的额度与并发约束都成立，不需要额外的 Redis。
 
 对外网络客户端只从 `asr_gateway/net.py` 创建。本机有全局 `HTTP(S)_PROXY`，腾讯请求走代理会被错误码 6001 拒绝，音频和密钥也会经过第三方出口。所以 httpx 使用 `trust_env=False`，websockets 显式 `proxy=None`，腾讯 SDK 在一处打补丁：`_get_proxy_from_env` 恒为 `None`，`requests` session `trust_env=False`。连 `127.0.0.1` 也走这套直连，避免回环被代理拐走。
 
