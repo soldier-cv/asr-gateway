@@ -141,7 +141,7 @@ class Router:
 
         if not eligible and not exhausted:
             raise ProviderUnavailable(
-                f"账号池内没有支持 [{biz}] 能力的账号。请检查 providers.yaml 的 capabilities 与 enabled，"
+                f"账号池内没有支持 [{biz}] 能力的账号。请在控制台「提供商账号」页检查 capabilities 与 enabled，"
                 "或补充新账号。",
                 details={"biz": biz},
             )
@@ -192,6 +192,7 @@ class Router:
             )
 
         attempts: list[Attempt] = []
+        quota_exhausted = False
         skipped = [
             Attempt(spec.name, spec.type, False, reason="额度已用尽，跳过", code=str(ErrorCode.QUOTA_EXCEEDED))
             for spec, _ in exhausted
@@ -201,6 +202,7 @@ class Router:
             provider = self.registry.get(spec, settings)
             reservation = await self.quota.reserve(spec, biz, estimate_base=estimate_base)
             if reservation is None:
+                quota_exhausted = True
                 attempts.append(
                     Attempt(spec.name, spec.type, False, "额度预占失败（并发下已被占满）", str(ErrorCode.QUOTA_EXCEEDED))
                 )
@@ -209,6 +211,7 @@ class Router:
             try:
                 result = await call(provider)
             except RemoteQuotaExhausted as exc:
+                quota_exhausted = True
                 await self.quota.release(reservation)
                 self._calibrate_exhausted(spec, biz)
                 attempts.append(
@@ -269,6 +272,14 @@ class Router:
             + (f" [{a.code}]" if a.code else "")
             for a in skipped + attempts
         ]
+        # 所有账号都是「厂商回报额度用尽」时，对外语义必须是 QUOTA_EXCEEDED，
+        # 不能笼统报 PROVIDER_UNAVAILABLE（attempts 里却写着 QUOTA_EXCEEDED）。
+        tried = attempts or skipped
+        if quota_exhausted and tried and all(a.code == str(ErrorCode.QUOTA_EXCEEDED) for a in tried):
+            raise QuotaExceeded(
+                f"业务 [{biz}] 在账号池内所有账号的厂商额度均已用尽：\n" + "\n".join(detail_lines),
+                details={"biz": biz, "attempts": [a.as_dict() for a in skipped + attempts]},
+            )
         raise ProviderUnavailable(
             f"账号池内支持 [{biz}] 的账号全部调用失败：\n" + "\n".join(detail_lines),
             details={"biz": biz, "attempts": [a.as_dict() for a in skipped + attempts]},

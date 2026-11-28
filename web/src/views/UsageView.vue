@@ -163,7 +163,7 @@
         <div class="banner-content">
           <span>
             当前计费月 <strong class="num">{{ usage.billing_month || '-' }}</strong>，下一次自然月重置日
-            <strong class="num">{{ usage.reset_date || '-' }}</strong>（本地预占计量 + 远端高水位对账）。
+            <strong class="num">{{ usage.reset_date || '-' }}。</strong>
           </span>
         </div>
       </div>
@@ -230,6 +230,7 @@ const tokens = ref([])
 const usage = ref({ providers: [] })
 const error = ref('')
 const loading = ref(false)
+let callsSeq = 0
 
 const dayOptions = [
   { value: 7, label: '近 7 天' },
@@ -268,16 +269,18 @@ function barClass(q) {
 }
 
 async function loadCalls() {
+  const mine = ++callsSeq
   loading.value = true
   error.value = ''
   try {
     const params = new URLSearchParams({ days: String(days.value), dimension: dimension.value })
     if (tokenId.value !== '') params.set('token_id', String(tokenId.value))
-    report.value = await get(`/admin/api/usage/calls?${params}`)
+    const data = await get(`/admin/api/usage/calls?${params}`)
+    if (mine === callsSeq) report.value = data
   } catch (err) {
-    error.value = err.message
+    if (mine === callsSeq) error.value = err.message
   } finally {
-    loading.value = false
+    if (mine === callsSeq) loading.value = false
   }
 }
 

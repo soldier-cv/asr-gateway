@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from sqlalchemy import delete, func, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.orm import Session
 
 from .orm import (
@@ -143,6 +143,21 @@ class Store:
             )
             legacy = versioned is None and inspector.has_table("admin_users")
         if legacy:
+            # 只有「完整」的旧库才能 stamp 到 initial 基线。残缺库 stamp 后
+            # 第二条迁移的 batch_alter_table('providers_config') 会直接崩，
+            # 与其给出难懂的 SQL 错误，不如在这里明确拒绝并给出处置建议。
+            baseline_tables = {
+                "usage_records", "remote_calibration", "tokens", "token_usage",
+                "providers_config", "gateway_settings", "config_meta",
+                "admin_users", "admin_sessions", "audit_log",
+            }
+            missing = sorted(t for t in baseline_tables if not inspector.has_table(t))
+            if missing:
+                raise RuntimeError(
+                    "检测到旧版 create_all 库缺少 initial 基线表：" + ", ".join(missing)
+                    + "。请先备份数据库并用 alembic stamp 基线后逐表补齐，或新建空库重新初始化；"
+                    "网关不会在启动热路径自愈 schema。"
+                )
             command.stamp(cfg, "06f73fe40181")
         # 迁移本身失败必须暴露：静默退回 create_all 会掩盖迁移错误，
         # 让库结构与迁移版本脱节（后续新增列永远不会被补上）。
@@ -250,6 +265,36 @@ class Store:
                 for k, v in values.items():
                     setattr(existing, k, v)
 
+    def set_calibration_if_higher(
+        self, *, provider: str, biz: str, billing_month: str, unit: str, amount: float, source: str
+    ) -> bool:
+        """原子抬高对账高水位。返回是否真的抬高，规避「先读后写」并发回摆。"""
+        values = dict(
+            unit=unit,
+            amount=float(amount),
+            source=source,
+            fetched_at=int(time.time()),
+        )
+        with self._lock, self._session() as s:
+            result = s.execute(
+                update(RemoteCalibration)
+                .where(
+                    RemoteCalibration.provider == provider,
+                    RemoteCalibration.biz == biz,
+                    RemoteCalibration.billing_month == billing_month,
+                    RemoteCalibration.amount < float(amount),
+                )
+                .values(**values)
+            )
+            if result.rowcount:
+                return True
+            # UPDATE 没影响行：要么已有更高水位，要么行还不存在。锁内二次判定，
+            # 避免对已存在的行再做 INSERT 触发唯一约束。
+            if s.get(RemoteCalibration, (provider, biz, billing_month)) is not None:
+                return False
+            s.add(RemoteCalibration(provider=provider, biz=biz, billing_month=billing_month, **values))
+            return True
+
     def get_calibration(self, provider: str, biz: str, billing_month: str) -> dict[str, Any] | None:
         with self._session() as s:
             r = s.get(RemoteCalibration, (provider, biz, billing_month))
@@ -325,11 +370,6 @@ class Store:
             for row in rows:
                 row.enabled = 0
             return bool(rows)
-
-    def all_key_hashes(self) -> list[str]:
-        with self._session() as s:
-            rows = s.execute(select(Token.key_hash)).scalars().all()
-        return [str(r) for r in rows]
 
     # -- 调用方令牌 --------------------------------------------------------
     def insert_token(
@@ -538,8 +578,11 @@ class Store:
             ]
         return settings, providers
 
-    def save_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> None:
-        """整体覆盖配置并自增版本号（页面每次保存都调用）。"""
+    def save_config(
+        self, settings: dict[str, Any], providers: list[dict[str, Any]], *, source: str | None = None
+    ) -> None:
+        """整体覆盖配置并自增版本号。source 一并写：配置内容与来源必须原子落库，
+        否则两步之间进程被杀会让页面保存的配置在下次启动被 providers.yaml 重新覆盖。"""
         with self._lock, self._session() as s:
             s.execute(delete(ProviderConfig))
             s.merge(Setting(key="settings", value=json.dumps(settings, ensure_ascii=False)))
@@ -559,6 +602,13 @@ class Store:
                     )
                 )
             self._bump_version_locked(s)
+            if source is not None:
+                src = s.get(ConfigMeta, "source")
+                value = 1 if source == "page" else 0
+                if src is None:
+                    s.add(ConfigMeta(key="source", value=value))
+                else:
+                    src.value = value
 
     @staticmethod
     def _bump_version_locked(s: Session) -> int:

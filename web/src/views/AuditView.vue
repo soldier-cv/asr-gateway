@@ -238,6 +238,7 @@ const actor = ref('')
 const action = ref('')
 const loading = ref(false)
 const error = ref('')
+let auditSeq = 0
 const selected = ref(null)
 
 const purgeOpen = ref(false)
@@ -280,6 +281,7 @@ function resetFilters() {
 }
 
 async function load(nextOffset = offset.value) {
+  const mine = ++auditSeq
   loading.value = true
   error.value = ''
   try {
@@ -288,13 +290,14 @@ async function load(nextOffset = offset.value) {
     if (actor.value.trim()) params.set('actor', actor.value.trim())
     if (action.value) params.set('action', action.value)
     const data = await get(`/admin/api/audit?${params}`)
+    if (mine !== auditSeq) return
     items.value = data.items || []
     total.value = data.total ?? items.value.length
     offset.value = data.offset ?? nextOffset
   } catch (err) {
-    error.value = err.message
+    if (mine === auditSeq) error.value = err.message
   } finally {
-    loading.value = false
+    if (mine === auditSeq) loading.value = false
   }
 }
 

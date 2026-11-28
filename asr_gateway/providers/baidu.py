@@ -326,6 +326,7 @@ class BaiduStreamSession(StreamSession):
         self._final_emitted = False
         self._texts: list[str] = []
         self.bytes_sent = 0
+        self._recv_timeout = float(provider.settings.stream_idle_timeout_seconds)
         self._sn = str(uuid.uuid4())
 
     async def start(self) -> None:
@@ -373,7 +374,8 @@ class BaiduStreamSession(StreamSession):
             return None
         while True:
             try:
-                raw = await self._ws.recv()
+                # 与腾讯一致加空闲超时：厂商静默不回帧时不能让会话/额度预占永久挂住。
+                raw = await asyncio.wait_for(self._ws.recv(), timeout=self._recv_timeout)
             except Exception as exc:  # noqa: BLE001 - websockets 关闭也走这里
                 if self._finished and not self._final_emitted:
                     self._final_emitted = True

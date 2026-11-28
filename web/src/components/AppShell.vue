@@ -97,7 +97,7 @@
 
       <main class="main-canvas">
         <RouterView v-slot="{ Component }">
-          <component :is="Component" @flash="onLegacyFlash" @health-updated="refreshHealth" />
+          <component :is="Component" />
         </RouterView>
       </main>
     </div>
@@ -380,16 +380,6 @@ function dismissToast(id) {
   if (idx >= 0) {
     const [removed] = toasts.value.splice(idx, 1)
     if (removed && removed.timer) clearTimeout(removed.timer)
-  }
-}
-
-function onLegacyFlash(payload) {
-  if (!payload) return
-  if (typeof payload === 'string') {
-    const isErr = payload.includes('失败') || payload.includes('异常') || payload.includes('错误')
-    notify(payload, isErr ? 'error' : 'success')
-  } else {
-    notify(payload.text, payload.tone || 'success', payload.duration || 4500)
   }
 }
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,9 @@ from .tokens import Permit, TokenService
 logger = logging.getLogger(__name__)
 
 ENV_API_KEY = "ASR_GATEWAY_API_KEY"
-_SENSITIVE_SECRET_KEYS = frozenset({"SECRET_KEY"})
+# 所有厂商调用凭证都不回显：腾讯 SECRET_ID/SECRET_KEY，百度 API_KEY/SECRET_KEY。
+# APP_ID 不是鉴权 secret（可回显用于辨认账号），所以不在此列。
+_SENSITIVE_SECRET_KEYS = frozenset({"SECRET_ID", "SECRET_KEY", "API_KEY"})
 
 
 def _sanitize_provider_for_admin(raw: dict[str, Any]) -> dict[str, Any]:
@@ -94,6 +97,7 @@ class Engine:
         self.store.init_schema()
         self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)
         pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
+        self._audit_retention_days = pool.settings.audit_retention_days
         # 计价规则从当前配置动态读取，配置面板保存后立即生效（热重载感知）。
         self.tokens = TokenService(
             self.store,
@@ -179,6 +183,15 @@ class Engine:
             self.registry.sync(list(pool.providers), pool.settings)
             if self._reconciler_allowed:
                 self.reconciler.resync(pool.settings)
+            # 审计保留天数也是页面可变配置：改小后应立即生效，不必等重启。
+            retention = pool.settings.audit_retention_days
+            if retention != self._audit_retention_days:
+                self._audit_retention_days = retention
+                if retention > 0:
+                    try:
+                        self.store.purge_audit(before=int(time.time()) - retention * 86400)
+                    except Exception:  # noqa: BLE001 - 清理失败不影响配置生效
+                        logger.debug("热重载后清理过期审计日志失败", exc_info=True)
             logger.info("配置热重载完成：providers=%s", [p.name for p in pool.providers])
         return reloaded
 
@@ -215,11 +228,17 @@ class Engine:
             return
         from .errors import Conflict
 
+        from .errors import BadRequest
+
+        try:
+            submitted = int(expected_version)
+        except (TypeError, ValueError):
+            raise BadRequest("expected_version 必须是整数") from None
         current = self.store.config_version()
-        if int(expected_version) != current:
+        if submitted != current:
             raise Conflict(
-                f"配置已被其他会话更新（当前版本 {current}，提交版本 {expected_version}），请刷新后重试",
-                details={"current_version": current, "expected_version": int(expected_version)},
+                f"配置已被其他会话更新（当前版本 {current}，提交版本 {submitted}），请刷新后重试",
+                details={"current_version": current, "expected_version": submitted},
             )
 
     def _apply_config(self, settings: dict[str, Any], providers: list[dict[str, Any]]) -> dict[str, Any]:

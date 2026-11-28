@@ -6,15 +6,12 @@
         <p class="page-sub">路由护栏、超时阈值、每日远端对账与令牌计价规则，保存后即时热生效</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn-outlined" :disabled="loading || busy" @click="load">
+        <button type="button" class="btn btn-outlined" :disabled="loading || busy" @click="onRefresh">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <polyline points="23 4 23 10 17 10" />
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
           </svg>
           <span>刷新</span>
-        </button>
-        <button type="submit" form="global-config-form" class="btn btn-filled" :disabled="busy || !isDirty">
-          {{ busy ? '保存中…' : '保存配置' }}
         </button>
       </div>
     </header>
@@ -41,7 +38,7 @@
             <div class="field">
               <label class="field-label" for="cfg-audit-days">审计日志自动保留天数</label>
               <input id="cfg-audit-days" v-model.number="draft.audit_retention_days" type="number" min="0" step="1">
-              <p class="field-hint">0 表示不自动清理；服务启动时按此天数清理历史审计日志。</p>
+              <p class="field-hint">0 表示不自动清理；保存后立即按此天数清理历史审计日志。</p>
             </div>
           </div>
         </div>
@@ -98,7 +95,7 @@
             <div class="field">
               <label class="field-label" for="cfg-stream-res">并发预占估算时长（秒）</label>
               <input id="cfg-stream-res" v-model.number="draft.stream_reserve_seconds" type="number" min="1" step="1">
-              <p class="field-hint">会话建立前按此时长预占额度，结束后按真实时长结算。</p>
+              <p class="field-hint">实时流会话的额度预占时长（秒）。</p>
             </div>
           </div>
         </div>
@@ -135,7 +132,7 @@
         <div class="card-head">
           <div>
             <h2 class="section-title">令牌计价规则（点数换算）</h2>
-            <p class="field-hint" style="margin: 2px 0 0">把各能力的不同计量方式统一折算为调用方令牌的月度点数</p>
+            <p class="field-hint" style="margin: 2px 0 0">按能力设置令牌点数扣减规则。</p>
           </div>
         </div>
         <div class="card-body">
@@ -233,6 +230,11 @@ function applyFromSettings(s) {
 function resetDraft() {
   if (!baseline.value) return
   Object.assign(draft, JSON.parse(baseline.value))
+}
+
+function onRefresh() {
+  if (isDirty.value && !window.confirm('有未保存的配置更改，刷新会丢弃这些更改。继续吗？')) return
+  load()
 }
 
 async function load() {

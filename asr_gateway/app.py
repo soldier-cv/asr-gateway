@@ -201,6 +201,19 @@ def create_app(
     @app.middleware("http")
     async def _security_and_access_log(request: Request, call_next: Any):
         started = time.monotonic()
+        # 双平面隔离对所有管理路由一视同仁，包括 login / logout（它们不挂 require_admin）。
+        # 数据面令牌出现在任何 /admin/api/* 请求里都必须是 403，而不是靠各端点自觉。
+        if request.url.path.startswith("/admin/api/"):
+            engine = getattr(request.app.state, "engine", None)
+            if engine is not None:
+                raw_key = request.headers.get(API_KEY_HEADER) or parse_bearer(request.headers.get("Authorization"))
+                if engine.is_agent_credential(raw_key):
+                    exc = Forbidden("agent 令牌不能访问管理接口")
+                    response = JSONResponse(exc.to_dict(), status_code=exc.status_code)
+                    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+                    response.headers.setdefault("X-Frame-Options", "DENY")
+                    response.headers.setdefault("Referrer-Policy", "no-referrer")
+                    return response
         response = await call_next(request)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         client = request.client.host if request.client else "-"
@@ -242,7 +255,7 @@ def create_app(
                 outcome=outcome,
                 target=target,
                 detail=detail,
-                ip=request.client.host if request.client else None,
+                ip=_client_ip(request),
             )
         except Exception:  # noqa: BLE001
             logger.debug("写审计日志失败", exc_info=True)
@@ -313,6 +326,24 @@ def create_app(
 
     def _cookie_secure() -> bool:
         return os.environ.get("ASR_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+    def _client_ip(request: Request) -> str | None:
+        """登录锁定 / 审计用的来源 IP。
+
+        反向代理后所有请求的 ``request.client.host`` 都是同一台代理，
+        按它做暴力破解计数会让任一攻击者锁死全部管理员。部署在可信代理后时，
+        用 ``ASR_TRUSTED_PROXY_COUNT=N`` 声明信任的代理层数，从 XFF 右往左取真实客户端。
+        """
+        host = request.client.host if request.client else None
+        try:
+            trusted = max(0, int(os.environ.get("ASR_TRUSTED_PROXY_COUNT", "0").strip() or "0"))
+        except ValueError:
+            trusted = 0
+        if trusted and host:
+            parts = [p.strip() for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+            if len(parts) >= trusted + 1:
+                return parts[-(trusted + 1)]
+        return host
 
     # ------------------------------------------------------------------ #
     # 错误处理
@@ -531,7 +562,7 @@ def create_app(
             raise BadRequest("请求体必须是 JSON 对象")
         username = str(body.get("username", "")).strip()
         password = str(body.get("password", ""))
-        ip = request.client.host if request.client else None
+        ip = _client_ip(request)
         locked = engine.admins.login_lock_remaining(username, ip)
         if locked > 0:
             _audit(request, engine, "login", outcome="denied", target=username, actor=username or "anonymous")
@@ -838,7 +869,7 @@ def create_app(
     ) -> dict[str, Any]:
         if retention_days < 1:
             raise BadRequest("retention_days 至少为 1")
-        before = int(__import__("time").time()) - int(retention_days) * 86400
+        before = int(time.time()) - int(retention_days) * 86400
         removed = engine.store.purge_audit(before=before)
         _audit(request, engine, "audit.purge", detail={"retention_days": retention_days, "removed": removed})
         return {"removed": removed, "retention_days": retention_days}
@@ -877,8 +908,14 @@ def create_app(
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str) -> HTMLResponse:
-        # 已知 API 前缀不该返回 HTML（未匹配的接口应 404）
-        if full_path.startswith(("admin/", "v1/")):
+        # 已知 API 前缀不该返回 HTML（未匹配的接口应 404 统一错误体）。
+        # 只挡 admin/v1 会让拼错的数据面路径（/usage/foo、/health/x）拿到 HTML 200。
+        api_exact = {"usage", "auth-status", "health", "openapi.json"}
+        api_prefixes = (
+            "admin/", "v1/", "assets/", "favicon", "logo",
+            "usage/", "auth-status/", "health/",
+        )
+        if full_path in api_exact or full_path.startswith(api_prefixes):
             raise NotFound("接口不存在")
         return _index_html()
 

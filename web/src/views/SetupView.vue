@@ -13,7 +13,7 @@
       </div>
 
       <h1 class="auth-title">初始化管理员</h1>
-      <p class="auth-sub">首次启动请创建管理员账号，与 Agent/MCP 数据面令牌完全独立。</p>
+      <p class="auth-sub">首次启动请创建管理员账号。</p>
 
       <div v-if="error" class="banner" data-tone="error">
         <div class="banner-content">

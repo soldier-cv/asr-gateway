@@ -78,9 +78,11 @@ def test_inline_secrets_masked_on_read_and_preserved_on_blank_update(tmp_path, m
         back_provider = client.get("/admin/api/config", cookies=cookies).json()["providers"][0]
         assert back_provider["secrets_mode"] == "inline"
         assert set(back_provider["secrets_configured"]) == {"SECRET_ID", "SECRET_KEY", "APP_ID"}
-        assert back_provider["secrets"]["SECRET_ID"] == "AKID-inline"
+        # 所有鉴权凭证（含腾讯 SECRET_ID）都脱敏，APP_ID 不是密钥可回显。
+        assert back_provider["secrets"]["SECRET_ID"] == ""
         assert back_provider["secrets"]["APP_ID"] == "1300000000"
         assert back_provider["secrets"]["SECRET_KEY"] == ""
+        assert "AKID-inline" not in str(back_provider)
         assert "secret-inline" not in str(back_provider)
 
         # 引擎内部已解析出真实密钥

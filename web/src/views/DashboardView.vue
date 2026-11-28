@@ -86,7 +86,7 @@
         </div>
         <div class="kpi-value">{{ loading ? '-' : totalTokens }}</div>
         <div class="kpi-meta">
-          <span>{{ activeStreams > 0 ? `当前 ${activeStreams} 路实时流` : '数据面独立认证' }}</span>
+          <span>{{ activeStreams > 0 ? `当前 ${activeStreams} 路实时流` : '当前无实时流' }}</span>
           <span>管理令牌 →</span>
         </div>
       </RouterLink>
@@ -175,10 +175,6 @@
               <div class="kv-item">
                 <span>每日远端对账</span>
                 <strong>{{ health.reconcile && health.reconcile.enabled ? '已开启' : '已关闭' }}</strong>
-              </div>
-              <div class="kv-item">
-                <span>网络代理隔离</span>
-                <strong>{{ health.network && health.network.httpx_trust_env === false ? '强制国内直连' : '默认' }}</strong>
               </div>
               <div class="kv-item">
                 <span>计费自然月</span>

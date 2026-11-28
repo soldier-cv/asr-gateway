@@ -377,8 +377,12 @@ class TencentProvider(ASRProvider):
             "convert_num_mode": 1,
             "word_info": 0,
         }
-        if int(config.sample_rate) == 8000 and self.engine_stream.startswith("16k"):
-            # 8k PCM 升采样到 16k 引擎识别（文档 input_sample_rate 参数）
+        if (
+            int(config.sample_rate) == 8000
+            and self.engine_stream.startswith("16k")
+            and str(config.audio_format).lower() == "pcm"
+        ):
+            # 官方文档：input_sample_rate 仅适用于 PCM 格式音频，非 PCM 传了会被忽略/报错。
             params["input_sample_rate"] = 8000
         sign_str = f"{net.TENCENT_WS_HOST}/asr/v2/{self.app_id}?" + "&".join(
             f"{k}={params[k]}" for k in sorted(params)
@@ -519,8 +523,15 @@ class TencentStreamSession(StreamSession):
         # 文档错误码表：4002 鉴权失败 / 4003 未开通 / 4004 资源包耗尽 / 4005 欠费 /
         # 4006 并发超限 / 5000-5002 机器负载 / 6001 境外调用（用了境外代理）
         kwargs: dict[str, Any] = {"provider_type": "tencent", "remote_code": str(code)}
-        if code in (4004, 4005, 4003):
-            return RemoteQuotaExhausted(f"腾讯云实时识别额度/服务不可用（{code}）：{message}", **kwargs)
+        if code in (4004, 4005):
+            return RemoteQuotaExhausted(f"腾讯云实时识别额度耗尽（{code}）：{message}", **kwargs)
+        if code == 4003:
+            # 官方文档：4003 = AppID 服务未开通，是永久配置问题，不是额度耗尽。
+            # 误判成额度会触发本地高水位校准，把该账号额度假性打到上限。
+            return ProviderError(
+                f"腾讯云实时识别服务未开通（4003）：{message}",
+                retryable=False, code=ErrorCode.CONFIG_ERROR, **kwargs
+            )
         if code in (4006, 5000, 5001, 5002, 4009):
             return ProviderError(f"腾讯云实时识别暂时不可用（{code}）：{message}", retryable=True, **kwargs)
         if code == 6001:

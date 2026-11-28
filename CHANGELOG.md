@@ -6,7 +6,15 @@
 
 ### Fixed
 - 全新安装的账号池不再预置 `tencent-acc1` / `tencent-acc2` / `local-sensevoice` 三个样例账号：仓库内置的 `providers.yaml` 与 `asr_gateway/defaults.py` 默认种子均改为空账号池，云厂商密钥不再要求从 env 读取。账号与密钥一律由用户在控制台「提供商账号」页填写并落库；旧的 `secrets: env` / `env:前缀` / 文件引用仅为兼容已有部署保留。
-- 新增回归测试：校验仓库种子与内置默认都是空账号池，且无云厂商环境变量也能正常启动。
+- 双平面隔离补齐最后一个缺口：`/admin/api/login` 与 `/admin/api/logout` 也会拒绝携带数据面令牌的请求（此前只有挂 `require_admin` 的端点拦）。新增 `ASR_TRUSTED_PROXY_COUNT`：反向代理部署按 `X-Forwarded-For` 取真实客户端 IP 做登录锁定与审计，避免任一攻击者借共享代理 IP 锁死全部管理员。
+- 密钥回显脱敏覆盖全部调用凭证：除 `SECRET_KEY` 外，腾讯 `SECRET_ID` 与百度 `API_KEY` 也不再明文回显；页面相应输入框改为密码框并支持「留空保留原值」。云厂商账号不再允许 `unlimited: true`，本地自建切换回云厂商时会复位额度。
+- 额度记账：提交用量改为「先落库再清预占」，DB 写失败时归还预占而不是永久漏记；预占低于最小计量单位（1 次/1 秒）直接拒绝；对账高水位改为存储层原子抬高（`UPDATE ... WHERE amount < new`），跨月对账写入对应账期。
+- 引导令牌轮换不再按名字删除/覆写用户创建的同名令牌；删除 `legacy_key_matches` / `all_key_hashes` 等旧 `api_keys` 双表死代码。
+- 配置保存把「配置内容 + 版本号 + 来源标记」放进同一事务，避免两步之间进程退出导致页面配置被 yaml 重新覆盖；`mark_dirty()` 对 page 来源配置也能强制重载。审计日志保留天数改为页面保存后立即生效。
+- 厂商适配：腾讯 WS 4003 不再误判为额度耗尽（实为服务未开通），`input_sample_rate` 仅对 PCM 生效；百度 WS 增加空闲超时；实时流 failover 尊重 `retryable` 并对厂商额度耗尽做本地校准；全部账号回报额度用尽时对外返回 `QUOTA_EXCEEDED` 而非 `PROVIDER_UNAVAILABLE`；短音频通道拒绝无法可靠判定长度的压缩格式（防止超长音频漏放）。
+- CI：manual 指定 `sha-*` 回滚 tag 时正确检出对应提交；健康探活改为容器内 `docker compose exec`；新增独立 migrate 步骤显式执行 `alembic upgrade head`。残缺旧库 stamp 前会校验基线表完整性并给出明确报错。
+- 文档与前端清理：README / INTEGRATION 中已删除的 `ADMIN_TOKEN` Bearer 示例改为登录 Cookie 流程；点数与「次数」口径统一；删除过期的 PyYAML / `/usage` 路由 / `schema_version` / 任务书描述；前端去掉重复保存入口与死代码，筛选切换加请求序号防止旧响应覆盖，精简实现说明类文案。前端包版本与后端对齐为 0.6.0。
+- 新增回归测试：双平面隔离（login/logout）、密钥脱敏、云厂商 unlimited 拒绝、额度提交失败释放预占，以及原有空种子回归。
 
 ## v0.6.0 - 2026-11-27
 

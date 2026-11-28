@@ -139,9 +139,11 @@ class QuotaManager:
             rem = self.remaining(spec, biz, month=month)
             if not rem.unlimited:
                 available = rem.remaining_base or 0.0
-                if available <= 0:
+                # 剩余不足一个最小计量单位（1 次 / 1 秒）时一律拒绝，绝不按零头预占。
+                # need 大于剩余时按剩余占满（保守估算），真实时长在 commit 时按实际入账。
+                if available < 1.0:
                     return None
-                need = min(need, available)  # 额度不够一次完整预占时，按剩余额度占满（够不够由厂商实际时长决定）
+                need = min(need, available)
             self._inflight[(spec.name, biz)] = self._inflight.get((spec.name, biz), 0.0) + need
         return Reservation(provider=spec.name, biz=biz, quota=quota, month=month, reserved_base=need)
 
@@ -154,6 +156,23 @@ class QuotaManager:
 
     async def commit(self, reservation: Reservation, *, actual_base: float, duration_seconds: float | None = None,
                      request_id: str | None = None) -> None:
+        amount = float(actual_base)
+        if reservation.quota.unit == "count":
+            amount = max(1.0, amount)  # 按次：成功调用至少记 1 次
+        # 先落库再清预占：DB 写失败时预占仍可释放，不会永久漏记已发生的厂商用量。
+        try:
+            self.store.record_usage(
+                provider=reservation.provider,
+                biz=reservation.biz,
+                billing_month=reservation.month,
+                unit=reservation.quota.base_unit,
+                amount=amount,
+                duration_seconds=duration_seconds,
+                request_id=request_id,
+            )
+        except Exception:
+            await self.release(reservation)
+            raise
         async with self._lock:
             key = (reservation.provider, reservation.biz)
             remaining = max(0.0, self._inflight.get(key, 0.0) - reservation.reserved_base)
@@ -162,18 +181,6 @@ class QuotaManager:
             else:
                 self._inflight[key] = remaining
             reservation.committed = True
-        amount = float(actual_base)
-        if reservation.quota.unit == "count":
-            amount = max(1.0, amount)  # 按次：成功调用至少记 1 次
-        self.store.record_usage(
-            provider=reservation.provider,
-            biz=reservation.biz,
-            billing_month=reservation.month,
-            unit=reservation.quota.base_unit,
-            amount=amount,
-            duration_seconds=duration_seconds,
-            request_id=request_id,
-        )
 
     async def release(self, reservation: Reservation) -> None:
         async with self._lock:
@@ -244,19 +251,17 @@ class QuotaManager:
         """
         month = month or current_billing_month()
         local = self.store.usage_for(provider, biz, month)
-        previous = self.store.get_calibration(provider, biz, month)
-        previous_amount = float(previous["amount"]) if previous else 0.0
-        high_water = max(local, previous_amount)
-        if amount_base <= high_water:
+        if amount_base <= local:
             logger.debug(
-                "对账值不高于已有高水位，跳过校准：%s/%s high_water=%s remote=%s",
-                provider, biz, high_water, amount_base,
+                "对账值不高于本地流水，跳过校准：%s/%s local=%s remote=%s",
+                provider, biz, local, amount_base,
             )
             return False
-        self.store.set_calibration(
+        # 高水位抬高交给存储层原子完成（UPDATE ... WHERE amount < new），
+        # 避免「先读后写」在并发/多进程下把已经拒绝过的额度还回去。
+        return self.store.set_calibration_if_higher(
             provider=provider, biz=biz, billing_month=month, unit=unit, amount=amount_base, source=source
         )
-        return True
 
 
 def quota_unit_label(unit: str | None) -> str:

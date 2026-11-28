@@ -40,10 +40,6 @@ export const POLICY_SHORT = {
   strict: '严格单账号',
 }
 
-export function policyLabel(key) {
-  return POLICIES[key] || key || '未设置'
-}
-
 export function policyShortLabel(key) {
   return POLICY_SHORT[key] || key || '未设置'
 }

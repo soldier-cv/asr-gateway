@@ -26,6 +26,7 @@ from .errors import (
     ProviderError,
     ProviderTimeout,
     ProviderUnavailable,
+    RemoteQuotaExhausted,
     QuotaExceeded,
 )
 from .providers.base import AudioInput, StreamConfig, StreamEventType
@@ -211,9 +212,19 @@ class ASRService:
             try:
                 try:
                     await session.start()
+                except RemoteQuotaExhausted as exc:
+                    reasons.append(f"{spec.name}: 厂商回报额度用尽：{exc.message}")
+                    logger.warning("实时识别账号 %s 厂商额度用尽，校准并尝试下一家：%s", spec.name, exc.message)
+                    self.router._calibrate_exhausted(spec, "stream")
+                    continue
                 except ProviderError as exc:
                     reasons.append(f"{spec.name}: {exc.message}")
-                    logger.warning("实时识别账号 %s 连接失败，尝试下一家：%s", spec.name, exc.message)
+                    logger.warning("实时识别账号 %s 连接失败（retryable=%s）：%s", spec.name, exc.retryable, exc.message)
+                    if not exc.retryable:
+                        # 永久性配置/参数错误换谁都没用，不能靠 failover 掩盖。
+                        await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+                        await self._safe_close(websocket)
+                        return
                     continue
                 # 连接已建立：告知客户端由谁提供服务。令牌点数在会话结束后按真实时长入账。
                 await self._safe_send(
@@ -369,6 +380,18 @@ class ASRService:
 
     @staticmethod
     def _enforce_short_limit(info: AudioInfo, settings: Settings) -> None:
+        # 压缩格式的字节数反推会严重低估时长（如 120s/6kbps Opus 只有约 90KB），
+        # 靠估算值放行等于把超长音频发给厂商并计费。护栏必须默认拒绝。
+        if not info.exact:
+            raise BadRequest(
+                f"短音频通道无法可靠判定 [{info.format}] 的时长，已拒绝以防止超长音频外发。"
+                "请改用 POST /v1/asr/file，或提供 WAV / FLAC / PCM 等可精确解析的格式。",
+                details={
+                    "format": info.format,
+                    "estimated_seconds": round(info.seconds, 3),
+                    "suggest": "POST /v1/asr/file",
+                },
+            )
         limit = settings.short_max_seconds
         if info.seconds > limit:
             raise AudioTooLong(
@@ -411,7 +434,8 @@ class ASRService:
         report = self.quota.report()
         pool = self.config.snapshot()
         report["config"] = {
-            "source": str(pool.source_path),
+            # 与 /health 一致：不向数据面暴露服务端绝对文件路径。
+            "source": pool.source_path.name,
             "revision": pool.revision,
             "loaded_at": int(pool.loaded_at),
             "provider_count": len(pool.providers),

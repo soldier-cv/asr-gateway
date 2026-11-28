@@ -50,7 +50,7 @@
           <div class="kv-item" v-if="testResult.request_id"><span>厂商 Request ID</span><strong class="mono">{{ testResult.request_id }}</strong></div>
           <div class="kv-item"><span>样音时长</span><strong class="num">{{ testResult.duration_seconds }} 秒</strong></div>
         </div>
-        <p class="field-hint" style="margin: 0">本次为真实识别调用，已计入该账号本月 short 额度。</p>
+        <p class="field-hint" style="margin: 0">本次为真实识别调用，会产生厂商用量。</p>
       </template>
 
       <template v-else>
@@ -244,8 +244,24 @@
           <div v-if="form.type === 'tencent'" class="platform-panel">
             <div v-if="form.secretMode === 'inline'" class="grid-2">
               <div class="field">
-                <label class="field-label" for="tc-sid">SecretId <span class="req">*</span></label>
-                <input id="tc-sid" v-model="form.secrets.SECRET_ID" type="text" autocomplete="off" placeholder="腾讯云 SecretId">
+                <label class="field-label" for="tc-sid">
+                  <span>SecretId <span class="req" v-if="!hasConfiguredSecret('SECRET_ID')">*</span></span>
+                  <span v-if="hasConfiguredSecret('SECRET_ID')" class="opt">已配置</span>
+                </label>
+                <div class="input-wrap">
+                  <input
+                    id="tc-sid"
+                    v-model="form.secrets.SECRET_ID"
+                    :type="showSecret ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    :placeholder="hasConfiguredSecret('SECRET_ID') ? '留空保持原 SecretId 不变' : '腾讯云 SecretId'"
+                  >
+                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                </div>
               </div>
               <div class="field">
                 <label class="field-label" for="tc-skey">
@@ -309,8 +325,24 @@
                 <input id="bd-appid" v-model="form.secrets.APP_ID" type="text" autocomplete="off" placeholder="纯数字 AppID">
               </div>
               <div class="field">
-                <label class="field-label" for="bd-ak">API Key <span class="req">*</span></label>
-                <input id="bd-ak" v-model="form.secrets.API_KEY" type="text" autocomplete="off" placeholder="百度 API Key">
+                <label class="field-label" for="bd-ak">
+                  <span>API Key <span class="req" v-if="!hasConfiguredSecret('API_KEY')">*</span></span>
+                  <span v-if="hasConfiguredSecret('API_KEY')" class="opt">已配置</span>
+                </label>
+                <div class="input-wrap">
+                  <input
+                    id="bd-ak"
+                    v-model="form.secrets.API_KEY"
+                    :type="showSecret ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    :placeholder="hasConfiguredSecret('API_KEY') ? '留空保持原 API Key 不变' : '百度 API Key'"
+                  >
+                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                </div>
               </div>
               <div class="field" style="grid-column: 1 / -1">
                 <label class="field-label" for="bd-sk">
@@ -604,6 +636,15 @@ function onTypeChange() {
   if (form.type === 'local') {
     form.quota.short.unlimited = true
     form.quota.stream.unlimited = true
+  } else {
+    // 云厂商不是无限量成员：从 local 切回来必须复位，否则会把额度护栏整个绕过。
+    const defaults = emptyQuota()
+    for (const cap of CAPABILITIES) {
+      const q = form.quota[cap.key]
+      if (!q) continue
+      q.unlimited = false
+      q.monthly = defaults[cap.key]?.monthly ?? q.monthly
+    }
   }
 }
 

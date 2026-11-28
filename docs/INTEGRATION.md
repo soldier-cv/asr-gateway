@@ -8,7 +8,7 @@
 | --- | --- |
 | `ASR_BASE` | 网关根地址，形如 `http://<host>:8720` |
 | `ASR_TOKEN` | 调用方令牌明文 |
-| `ADMIN_TOKEN` | 管理者令牌。只有最后一节和个别错误对照才用，调用方程序不要保存它 |
+| 管理面会话 Cookie | 只在最后一节的管理操作中使用：先 `POST /admin/api/login` 登录换 Cookie，调用方程序不要保存它 |
 
 成功和失败的正文都是 JSON，`Content-Type` 为 `application/json`，中文是 UTF-8 原文。
 
@@ -42,7 +42,7 @@ WebSocket 鉴权放在查询参数 `api_key`。请求头 `X-API-Key` 同样可�
 | `file` | `POST /v1/asr/file` |
 | `stream` | `WS /v1/asr/stream` |
 
-`GET /usage` 只要求令牌有效，不占用上面三种能力的 scope，也不增加月度成功次数。
+`GET /usage` 只要求令牌有效，不占用上面三种能力的 scope，也不扣减月度点数。
 
 错误正文的形状是：
 
@@ -359,7 +359,7 @@ HTTP 200。缺令牌或令牌无效时 HTTP 401，`code` 为 `UNAUTHORIZED`。�
     }
   ],
   "config": {
-    "source": "/tmp/asr_doc_lab/providers.yaml",
+    "source": "providers.yaml",
     "revision": 1,
     "loaded_at": 1794805779,
     "provider_count": 1
@@ -403,7 +403,7 @@ HTTP 200。缺令牌或令牌无效时 HTTP 401，`code` 为 `UNAUTHORIZED`。�
 
 `reconciled_at` 与 `generated_at` 在这次快照里是同一个 unix 秒。它是生成这份报表的时间，不是「上一次对账成功的时间」。缓存报表时用 `generated_at`。
 
-`capabilities` 按字母序排列，这次是 `file`、`short`、`stream`。小时数保留 4 位小数。上面 `file.used` 的 `0.0003` 就是那 1 秒文件（`1 / 3600` 四舍五入到 4 位）。URL 那次厂商时长为 0，没有再增加小时数，但令牌成功次数仍然加了 1，所以 `tokens[].used` 是 3。
+`capabilities` 按字母序排列，这次是 `file`、`short`、`stream`。小时数保留 4 位小数。上面 `file.used` 的 `0.0003` 就是那 1 秒文件（`1 / 3600` 四舍五入到 4 位）。URL 那次厂商时长为 0，没有再增加小时数，但短音频按次计费，令牌点数仍加了 1，所以 `tokens[].used` 是 3。
 
 `usage_policy_by_biz` 只包含服务端按业务单独配置过的策略。这次只有 `short`。没出现的业务沿用 `usage_policy`。
 
@@ -515,6 +515,8 @@ asyncio.run(main())
   <pre id="log"></pre>
   <script>
     const ASR_BASE = "http://<host>:8720";
+    // 仅用于本机调试：不要把长期数据面令牌明文写进静态页面，
+    // 生产环境应由后端会话换取短期凭证或由用户输入。
     const ASR_TOKEN = "在这里填入令牌明文";
     const logNode = document.getElementById("log");
     let socket = null;
@@ -702,12 +704,12 @@ WebSocket 没带 `api_key`、也没带 `X-API-Key` 时，不需要发 `start` �
 {
   "error": {
     "code": "SCOPE_DENIED",
-    "message": "令牌无权调用 file 能力。当前范围：short。本月已用 0 次，剩余 10 次，重置日 2026-12-01。"
+    "message": "令牌无权调用 file 能力。当前范围：short。本月已用 0 点，剩余 10 点，重置日 2026-12-01。"
   }
 }
 ```
 
-同一枚令牌走实时连接，要先发 `start`，随后的错误帧把能力名换成 `stream`，其余句子相同：`令牌无权调用 stream 能力。当前范围：short。本月已用 0 次，剩余 10 次，重置日 2026-12-01。`
+同一枚令牌走实时连接，要先发 `start`，随后的错误帧把能力名换成 `stream`，其余句子相同：`令牌无权调用 stream 能力。当前范围：short。本月已用 0 点，剩余 10 点，重置日 2026-12-01。`
 
 `message` 里的已用、剩余、重置日是这枚令牌的账，方便人读。程序以 `code` 为准。
 
@@ -719,7 +721,7 @@ WebSocket 没带 `api_key`、也没带 `X-API-Key` 时，不需要发 `start` �
 {
   "error": {
     "code": "TOKEN_DISABLED",
-    "message": "令牌已停用。本月已用 0 次，剩余 10 次，重置日 2026-12-01。"
+    "message": "令牌已停用。本月已用 0 点，剩余 10 点，重置日 2026-12-01。"
   }
 }
 ```
@@ -798,10 +800,14 @@ import requests
 import websockets
 
 base = os.environ["ASR_BASE"]
-admin = os.environ["ADMIN_TOKEN"]
-created = requests.post(
+session = requests.Session()
+session.post(
+    base + "/admin/api/login",
+    json={"username": os.environ["ADMIN_USERNAME"], "password": os.environ["ADMIN_PASSWORD"]},
+    timeout=30,
+).raise_for_status()
+created = session.post(
     base + "/admin/api/tokens",
-    headers={"Authorization": "Bearer " + admin},
     json={
         "name": "one-stream",
         "business": "demo",
@@ -843,7 +849,7 @@ async def main():
 asyncio.run(main())
 ```
 
-这段需要管理者令牌，只为对照错误正文。调用方程序不要申请 `ADMIN_TOKEN`。
+这段需要先登录管理控制台换取会话 Cookie，只为对照错误正文。调用方程序不要持有管理会话。
 
 ### `PROVIDER_UNAVAILABLE`
 
@@ -991,7 +997,7 @@ if resp.status_code != 400:
 
 月度按自然月。`billing_month` 形如 `2026-11`。`reset_date` 是下一次重置日，这次实测为 `2026-12-01`，也就是下月 1 日。令牌次数和账号池额度都看这个重置日。
 
-令牌的 `monthly_limit` 是本月成功次数。空值表示不限，这时 `unlimited` 为 true，`remaining` 为 `null`。发放时不传 `monthly_limit` 就是这种。不传 `max_concurrent_stream` 时实测为 1。
+令牌的 `monthly_limit` 是本月**点数**额度，不是调用次数：短音频每次成功 1 点，实时流与长音频按真实时长每分钟 1 点（不足一分钟按比例）。空值表示不限，这时 `unlimited` 为 true，`remaining` 为 `null`。发放时不传 `monthly_limit` 就是这种。不传 `max_concurrent_stream` 时实测为 1。
 
 计入次数的时机：
 
@@ -1014,15 +1020,23 @@ if resp.status_code != 400:
 
 这一节是给管理者看的最小闭环。调用方拿到明文之后不需要调用这些地址。
 
-管理接口只认请求头 `Authorization: Bearer <ADMIN_TOKEN>`。没带管理令牌是 HTTP 401：
+管理接口只认登录会话 Cookie（`asr_admin_session`）。静态 `ADMIN_TOKEN` / Bearer 已彻底移除，未登录是 HTTP 401：
 
 ```json
 {
   "error": {
     "code": "UNAUTHORIZED",
-    "message": "缺少或无效的管理令牌（请求头 Authorization: Bearer）"
+    "message": "缺少或无效的管理令牌（请先登录管理控制台）"
   }
 }
+```
+
+先登录并把 Cookie 存下来：
+
+```bash
+curl -sS -c cookies.txt -X POST "$ASR_BASE/admin/api/login" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"<你的口令>"}'
 ```
 
 用调用方令牌访问管理接口，无论放在 `X-API-Key` 还是 `Authorization: Bearer`，都是 HTTP 403：
@@ -1039,18 +1053,17 @@ if resp.status_code != 400:
 发放 `POST /admin/api/tokens`，HTTP 201。`token` 只在这一次响应里出现。列表 `GET /admin/api/tokens` 的每一项没有 `token` 字段。吊销 `DELETE /admin/api/tokens/<id>` 返回 `{"id": <id>, "revoked": true}`。吊销后原明文再调短音频，就是上一节的 `UNAUTHORIZED`。
 
 ```bash
-create_body=$(curl -sS -X POST "$ASR_BASE/admin/api/tokens" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+create_body=$(curl -sS -b cookies.txt -X POST "$ASR_BASE/admin/api/tokens" \
   -H "Content-Type: application/json" \
   -d '{"name":"caller-demo","business":"demo","scopes":["short","file","stream"],"monthly_limit":1000,"max_concurrent_stream":2}')
 printf '%s\n' "$create_body"
 token=$(printf '%s' "$create_body" | python -c 'import json,sys; print(json.load(sys.stdin)["token"])')
 token_id=$(printf '%s' "$create_body" | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "$ASR_BASE/admin/api/tokens"
+curl -sS -b cookies.txt "$ASR_BASE/admin/api/tokens"
 printf '\n'
 curl -sS -H "X-API-Key: $token" -F "file=@sample.wav" -F "language=zh" "$ASR_BASE/v1/asr/transcribe"
 printf '\n'
-curl -sS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" "$ASR_BASE/admin/api/tokens/$token_id"
+curl -sS -X DELETE -b cookies.txt "$ASR_BASE/admin/api/tokens/$token_id"
 printf '\n'
 curl -sS -H "X-API-Key: $token" -F "file=@sample.wav" "$ASR_BASE/v1/asr/transcribe"
 printf '\n'

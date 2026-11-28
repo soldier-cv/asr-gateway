@@ -462,6 +462,12 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
             "请显式写 {monthly: N, unit: ...} 或 {unlimited: true, unit: ...}"
             "（额度护栏默认拒绝，不允许隐式无限量）"
         )
+    # 只有本地自建 ASR 允许无限量；云厂商的「无限量」等于关掉免费额度护栏，
+    # 会把硬性预算闸门变成静默付费通道。
+    if ptype != "local":
+        for biz, q in quota.items():
+            if q.unlimited:
+                raise ConfigError(f"账号 {name}（type={ptype}）的 quota.{biz} 不允许 unlimited: true")
     options = raw.get("options") or {}
     if not isinstance(options, Mapping):
         raise ConfigError(f"账号 {name} 的 options 必须是 mapping")
@@ -560,6 +566,7 @@ class ConfigManager:
         self._lock = threading.RLock()
         self._pool: PoolConfig | None = None
         self._stat: tuple[float, int] | None = None
+        self._force_reload = False
         self._revision = 0
         self._config_version = 0
         self.last_error: str | None = None
@@ -591,8 +598,7 @@ class ConfigManager:
             raise ConfigError(f"配置文件为空：{self.path}")
         pool = parse_config_data(data, source_path=self.path, env=self._env)
         settings_raw, providers_raw = pool_to_raw(pool)
-        self.store.save_config(settings_raw, providers_raw)
-        self.store.set_config_source("file")
+        self.store.save_config(settings_raw, providers_raw, source="file")
         self._config_version = self.store.config_version()
         return True
 
@@ -605,8 +611,8 @@ class ConfigManager:
         self.store.save_config(
             json.loads(json.dumps(DEFAULT_SETTINGS_RAW)),
             json.loads(json.dumps(DEFAULT_PROVIDERS_RAW)),
+            source="file",
         )
-        self.store.set_config_source("file")
         self._config_version = self.store.config_version()
         return True
 
@@ -700,8 +706,9 @@ class ConfigManager:
             file_changed = (
                 db_source != "page" and current is not None and current != self._stat
             )
-            if not force and self._pool is not None and not version_changed and not file_changed:
+            if not force and not self._force_reload and self._pool is not None and not version_changed and not file_changed:
                 return False
+            self._force_reload = False
             try:
                 self._load_locked()
                 return True
@@ -715,7 +722,9 @@ class ConfigManager:
     def mark_dirty(self) -> None:
         """SIGHUP 处理：强制下一次请求时重载。"""
         with self._lock:
+            # 仅清 _stat 对 page 来源无效（maybe_reload 要求 db_source != "page" 才看文件）。
             self._stat = None
+            self._force_reload = True
 
     # -- 页面配置写入 -------------------------------------------------------
     def save_raw_config(self, settings_raw: dict[str, Any], providers_raw: list[dict[str, Any]]) -> PoolConfig:
@@ -725,8 +734,7 @@ class ConfigManager:
                 raise ConfigError("当前无数据库存储，无法保存配置")
             # 先校验（失败不落库）
             pool = self._parse_raw(settings_raw, providers_raw, source=str(self.path))
-            self.store.save_config(settings_raw, providers_raw)
-            self.store.set_config_source("page")
+            self.store.save_config(settings_raw, providers_raw, source="page")
             self._config_version = self.store.config_version()
             self._revision += 1
             result = PoolConfig(

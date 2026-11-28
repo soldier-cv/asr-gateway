@@ -3,7 +3,7 @@
     <header class="page-header">
       <div class="page-header-main">
         <h1 class="page-title">调用令牌</h1>
-        <p class="page-sub">供业务系统、Agent 与 MCP 客户端调用语音识别接口，与管理员会话完全隔离</p>
+        <p class="page-sub">供业务系统、Agent 与 MCP 客户端调用语音识别接口</p>
       </div>
       <div class="page-actions">
         <button type="button" class="btn btn-outlined" :disabled="loading" @click="load">

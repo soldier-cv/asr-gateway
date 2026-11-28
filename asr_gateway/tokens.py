@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import quota as quota_mod
-from .apikeys import hash_api_key, verify_api_key
+from .apikeys import hash_api_key
 from .db import Store
 from .errors import (
     BadRequest,
@@ -349,38 +349,27 @@ class TokenService:
         if not raw:
             return
         digest = hash_api_key(raw)
-        rows = self.store.find_tokens_by_name(BOOTSTRAP_NAME)
-        current = rows[-1] if rows else None
-        for extra in rows[:-1]:
-            self.store.delete_token(extra["id"])
-        if current is not None and hmac.compare_digest(current["key_hash"], digest):
+        # 只把 business=bootstrap 的记录视为自己人。用户在页面创建的同名令牌
+        # 绝不能被静默删除/覆写（旧实现按 name 取最后一条并删其余，会连带删掉流水）。
+        owned = [r for r in self.store.find_tokens_by_name(BOOTSTRAP_NAME) if r.get("business") == "bootstrap"]
+        current = next(
+            (r for r in owned if hmac.compare_digest(str(r["key_hash"]), digest)), None
+        )
+        if current is not None:
             if not current["enabled"]:
                 self.store.update_token(current["id"], {"enabled": 1})
             return
-        fields = {
-            "scopes": json.dumps(list(CAPABILITIES), ensure_ascii=False),
-            "monthly_limit": None,
-            "max_concurrent_stream": 1,
-            "enabled": 1,
-        }
-        if current is None:
-            self.store.insert_token(
-                name=BOOTSTRAP_NAME,
-                key_prefix=raw[:_PREFIX_LEN],
-                key_hash=digest,
-                scopes_json=fields["scopes"],
-                business="bootstrap",
-                monthly_limit=None,
-                max_concurrent_stream=1,
-            )
-            return
-        # 引导 key 轮换：原位改哈希，避免留下还能用的旧明文。
-        self.store.replace_token_secret(
-            current["id"],
+        # 引导 key 轮换：停用自己创建的旧引导令牌（旧明文立即失效），新增一枚。
+        # 不删除记录，避免误伤同名用户令牌及其用量流水。
+        for old in owned:
+            self.store.update_token(old["id"], {"enabled": 0})
+        self.store.insert_token(
+            name=BOOTSTRAP_NAME,
             key_prefix=raw[:_PREFIX_LEN],
             key_hash=digest,
-            scopes_json=fields["scopes"],
+            scopes_json=json.dumps(list(CAPABILITIES), ensure_ascii=False),
             business="bootstrap",
+            monthly_limit=None,
             max_concurrent_stream=1,
         )
 
@@ -630,12 +619,3 @@ class TokenService:
         remaining = max(0.0, float(limit) - used - inflight)
         return used, remaining, f"{remaining:g} 点", reset
 
-
-def legacy_key_matches(store: Store, raw: str | None) -> bool:
-    """旧式 api_keys 表里有没有这把明文（含已停用）。只用于管理面隔离，不放行数据面。"""
-    if not raw:
-        return False
-    hashes = store.all_key_hashes()
-    if not hashes:
-        return False
-    return verify_api_key(raw, hashes) is not None

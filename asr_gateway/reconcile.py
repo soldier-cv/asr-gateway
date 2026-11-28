@@ -19,7 +19,7 @@ from typing import Any
 from .config import ConfigManager
 from .errors import GatewayError
 from .providers import ProviderRegistry
-from .quota import QuotaManager
+from .quota import QuotaManager, current_billing_month
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +67,14 @@ class Reconciler:
                     continue
                 quota_spec = spec.quota_for(biz)
                 unit = quota_spec.base_unit if quota_spec else "count"
+                # 远端值属于 day 所在月份，必须写到对应账期，否则跨月对账会污染本月额度。
                 changed = self.quota.apply_calibration(
                     provider=spec.name,
                     biz=biz,
                     amount_base=float(amount_base),
                     unit=unit,
                     source=f"{spec.type}:GetUsageByDate",
+                    month=current_billing_month(datetime.fromisoformat(day)),
                 )
                 results.append(
                     {

@@ -26,7 +26,7 @@
 
 厂商的用量接口有分钟到小时级延迟。拿它做实时准入，额度一定会超。网关自己把每次调用记进 sqlite（账号 × 业务 × 自然月），调用前用这笔账做准入。
 
-每天最多一次 `GetUsageByDate`（`BizNameList = [asr_rt, asr_rec]`）只用来校准。校准取 `max(本地, 远端)`：远端更大就补上漏记（进程崩溃、有人绕过网关直连），远端更小也不把已经记上的用量减回去。一句话识别没有对应的腾讯统计项，只走本地计量。
+每天最多一次 `GetUsageByDate`（`BizNameList = [asr_rt, asr_rec]`）只用来校准（目前仅腾讯云账号支持；百度与本地自建以本地流水为准）。校准取 `max(本地, 远端)`：远端更大就补上漏记（进程崩溃、有人绕过网关直连），远端更小也不把已经记上的用量减回去。一句话识别没有对应的腾讯统计项，只走本地计量。
 
 ### 为什么按能力抽象，不按厂商抽象
 
@@ -47,8 +47,11 @@
    QuotaManager        预占 / 提交 / 释放，sqlite 流水，自然月
         │
    Provider            tencent（官方 SDK + 文档中的 WS 签名）
-                       local（8710 的 HTTP 与 WS）
+                       baidu（REST access_token + WS）
+                        local（8710 的 HTTP 与 WS）
 ```
+
+**多实例限制**：令牌点数预占、实时并发计数与登录失败锁定目前是进程内状态。单容器部署不受影响；若用同一 `DATABASE_URL` 起多个副本，这些护栏不跨进程守恒（实际放行量最多为副本数倍）。需要多实例时先引入分布式计数（Redis 或带行锁的预占表），否则请保持单 worker / 单副本。
 
 对外网络客户端只从 `asr_gateway/net.py` 创建。本机有全局 `HTTP(S)_PROXY`，腾讯请求走代理会被错误码 6001 拒绝，音频和密钥也会经过第三方出口。所以 httpx 使用 `trust_env=False`，websockets 显式 `proxy=None`，腾讯 SDK 在一处打补丁：`_get_proxy_from_env` 恒为 `None`，`requests` session `trust_env=False`。连 `127.0.0.1` 也走这套直连，避免回环被代理拐走。
 
@@ -74,7 +77,7 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 ## 环境变量
 
-配置真相源是**控制台页面**：云厂商密钥、供应商账号、额度与超时等都在页面设置并落库。env 只保留少数无法在页面配置的值，不进 git。`.env.example` 列出全部可用项。
+配置真相源是**控制台页面**：云厂商密钥、供应商账号、额度与超时等都在页面设置并落库。env 只保留少数无法在页面配置的值，不进 git。`.env.example` 列出必填项，其余按需变量见下表（env 中不放任何云厂商密钥）。
 
 | 变量 | 作用 | 必要性 |
 | --- | --- | --- |
@@ -86,6 +89,8 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 | `DATABASE_URL` | 默认 sqlite；切 PostgreSQL/MySQL 才需要（需装对应驱动） | 按需 |
 | `ASR_GATEWAY_TOKEN_ENV` | 新发令牌的环境段，live 或 test，默认 live | 按需 |
 | `ASR_GATEWAY_CONFIG` | providers.yaml 种子路径，镜像已内置 `/app/providers.yaml`，通常不用设 | 按需 |
+| `ASR_TRUSTED_PROXY_COUNT` | 部署在 N 层可信反向代理后时设为 N，登录锁定/审计才按 `X-Forwarded-For` 取真实客户端 IP；默认 0（直连） | 按需 |
+| `ASR_COOKIE_SECURE` | 设为 1/true 时给会话 Cookie 加 `Secure`（仅 HTTPS 部署开启） | 按需 |
 
 云厂商密钥在控制台「提供商」页新增/编辑账号时直接填写 SecretId / SecretKey / AppId（内联存库，明文随配置落 DB，注意保护 `data/` 目录权限）。旧的 `secrets: env` / `env:TENCENT_2` / 文件路径引用方式仍兼容，但不再需要在 env 里填 `TENCENT_*`。
 
@@ -123,27 +128,29 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" http://127.0.0.1:8720/usage
 
 `ASR_GATEWAY_API_KEY` 仍可作为引导值。启动时把它同步成名为 `env-bootstrap` 的全能力、不限额令牌，数据面只认 `tokens` 表。
 
-管理面和数据面分开。`ADMIN_TOKEN` 来自环境变量；没配则首次启动生成 `secrets/admin_token`（权限 600）。请求头是 `Authorization: Bearer`。agent 令牌访问任何 `/admin/api/*` 返回 403，没有管理令牌返回 401。
+管理面只认登录会话 Cookie，不支持任何静态 Bearer 管理令牌。先登录拿 Cookie，再调用管理接口；数据面令牌出现在任何 `/admin/api/*` 请求上一律 403，未登录 401。
 
 ```bash
-curl -s -X POST http://127.0.0.1:8720/admin/api/tokens \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+curl -s -c cookies.txt -X POST http://127.0.0.1:8720/admin/api/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"<你的口令>"}'
+
+curl -s -b cookies.txt -X POST http://127.0.0.1:8720/admin/api/tokens \
   -H "Content-Type: application/json" \
   -d '{"name":"box","business":"采数盒语音","scopes":["short"],"monthly_limit":100,"max_concurrent_stream":1}'
 
-curl -s http://127.0.0.1:8720/admin/api/tokens \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 ```
 
 发放响应里的 `token` 字段只出现这一次。列表只回 `key_prefix`。
 
 `PATCH /admin/api/tokens/<id>` 改 `scopes`、`monthly_limit`、`max_concurrent_stream`、`enabled`。`DELETE` 吊销。
 
-控制台：浏览器打开 `http://127.0.0.1:8720/`。前端是 Vue 3 + Vite 的 SPA，构建产物由网关同进程托管，支持 history 路由：`/dashboard`、`/tokens`、`/usage`、`/providers`、`/config`、`/audit` 都是真实 URL，可刷新、分享、前进后退。源码在 `web/`，`npm run build` 产出 `web/dist/`；生产镜像由多阶段 Dockerfile 注入该目录，CI 无需额外步骤。六个模块：仪表、用量、令牌、提供商、配置面板、日志审计。配置面板可改供应商与全局设置并立即生效；提供商列表提供一键测活（只校验配置与密钥，不发起计费识别）。
+控制台：浏览器打开 `http://127.0.0.1:8720/`。前端是 Vue 3 + Vite 的 SPA，构建产物由网关同进程托管，支持 history 路由：`/dashboard`、`/tokens`、`/usage-report`、`/providers`、`/config`、`/audit`、`/login`、`/setup` 都是真实 URL，可刷新、分享、前进后退。注意 `/usage` 是数据面 JSON 接口，浏览器直接打开会返回 401/JSON，控制台用量报表路径是 `/usage-report`。源码在 `web/`，`npm run build` 产出 `web/dist/`；生产镜像由多阶段 Dockerfile 注入该目录，CI 无需额外步骤。八个模块：仪表、用量、令牌、提供商、配置面板、日志审计、登录、首启向导。配置面板可改供应商与全局设置并立即生效；提供商列表提供一键测活（只校验配置与密钥，不发起计费识别）。
 
 `last_used_at` 在鉴权成功后由后台线程批量写入，不放在音频转发循环里。
 
-数据面令牌调用 `GET /usage` 只返回自己的令牌与业务明细，管理令牌才看全局，避免越权枚举他人令牌。
+数据面令牌调用 `GET /usage` 时，令牌与业务明细按自身收敛，不暴露他人令牌名称/前缀/额度；厂商额度池为只读摘要。完整明细与管理操作只在管理面。
 
 ### 两套权限，完全分开
 
@@ -152,7 +159,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 
 静态管理令牌 `ADMIN_TOKEN` 已**彻底移除**：它不能改密、不会过期，也无法归责到人。管理面只有一种凭证，即登录会话 Cookie。CI/测试若需调用管理接口，自建测试管理员并登录（见 `tests/support.py` 的 `configure_test_admin` / `admin_cookies`）。
 
-登录防护：同一来源与用户名连续输错 5 次口令后锁定 15 分钟；会话 token 在库中只存 sha256 哈希。会话 Cookie 使用 HttpOnly + SameSite=Lax；因内网为 HTTP 部署，未设置 `secure`（设置后浏览器在 HTTP 下不会发送 Cookie，会导致无法登录）。
+登录防护：同一来源与用户名连续输错 5 次口令后锁定 15 分钟；反向代理部署需设置 `ASR_TRUSTED_PROXY_COUNT`，否则所有请求会被当成同一来源，攻击者可借代理 IP 锁死任意管理员。会话 token 在库中只存 sha256 哈希。会话 Cookie 使用 HttpOnly + SameSite=Lax；因内网为 HTTP 部署，未设置 `secure`（设置后浏览器在 HTTP 下不会发送 Cookie，会导致无法登录）。
 
 ### 日志与清理
 
@@ -164,7 +171,7 @@ curl -s http://127.0.0.1:8720/admin/api/tokens \
 ### 存储与 schema
 
 - 调用方只有一个真相源 `tokens` 表：旧式 API Key 与令牌共用该表，不再有独立的 `api_keys` 表，避免双写漂移。
-- `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；`schema_version` 表记录版本号，供后续迁移。
+- `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；schema 版本以 Alembic 的 `alembic_version` 为准，旧库里的 `schema_version` 表仅为兼容读取保留，不作为迁移依据。
 - YAML 解析统一用 PyYAML（硬依赖），不再自带手写解析器。
 
 #### 旧库升级到 Alembic 管理的正确姿势（v0.4.0 事故复盘）
@@ -354,7 +361,7 @@ export ASR_GATEWAY_MCP_API_KEY='asr_live_...'   # 或不设，回退到 ASR_GATE
 
 硬依赖：`fastapi`、`uvicorn`、`httpx`、`websockets`、`tencentcloud-sdk-python`、`mcp`、`pytest`。腾讯 HTTP API 只用官方 SDK，不手写 TC3-HMAC-SHA256。实时 WS 的 HMAC-SHA1 签名按腾讯文档 [1093/48982](https://cloud.tencent.com/document/api/1093/48982) 实现，SDK 不覆盖这个通道。
 
-`providers.yaml` 优先用 PyYAML。环境里没有 PyYAML 时退回 `asr_gateway/yamlmini.py`，所以 PyYAML 不是硬依赖。
+`providers.yaml` 使用 PyYAML 解析，它是硬依赖（手写 mini 解析器已移除）。
 
 ## 测试
 
