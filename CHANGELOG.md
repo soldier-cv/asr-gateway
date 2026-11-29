@@ -2,6 +2,11 @@
 
 所有值得注意的变更都记录在此。格式遵循 Keep a Changelog，版本遵循 SemVer。
 
+## v0.7.2 - 2026-11-29
+
+### Changed
+- 生产与本地 Docker Compose 为 `asr-gateway` 补充 CPU / 内存限制与预留（上限 1 CPU / 768M），并启用 json-file 日志滚动（max-size=10m，max-file=3），避免容器日志无限占盘。
+
 ## v0.7.1 - 2026-11-29
 
 ### Fixed
