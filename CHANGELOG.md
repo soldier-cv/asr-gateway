@@ -2,6 +2,11 @@
 
 所有值得注意的变更都记录在此。格式遵循 Keep a Changelog，版本遵循 SemVer。
 
+## v0.7.3 - 2026-11-29
+
+### Changed
+- Woodpecker 部署在 `compose up --force-recreate` 之前，把本 tag 的 `docker-compose.yml` 同步到 `/opt/deploy/asr-gateway`（不覆盖 `.env` / data / secrets），使资源限制与日志滚动随发版自动生效。
+
 ## v0.7.2 - 2026-11-29
 
 ### Changed

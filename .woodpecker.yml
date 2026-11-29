@@ -143,9 +143,11 @@ steps:
         set -eu
         unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
         tag="$$(cat .ci-release-tag)"
-        # compose 与生产 .env 都在宿主部署目录，CI 与手工部署读同一份配置
+        # 把本 tag 的 compose（含资源限制与日志滚动）同步到宿主部署目录。
+        # 只覆盖 docker-compose.yml，不碰 .env / data / secrets。
+        cp docker-compose.yml /opt/deploy/asr-gateway/docker-compose.yml
         cd /opt/deploy/asr-gateway
-        IMAGE_TAG="$$tag" docker compose up -d --force-recreate
+        IMAGE_TAG="$$tag" docker compose up -d --force-recreate --remove-orphans
         # 健康验证（容器内探活，不依赖宿主端口映射/默认 bridge 网段）
         for i in $$(seq 1 20); do
           if docker compose exec -T asr-gateway python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8720/health', timeout=5)" >/dev/null 2>&1; then
