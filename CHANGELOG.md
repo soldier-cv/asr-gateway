@@ -2,6 +2,12 @@
 
 所有值得注意的变更都记录在此。格式遵循 Keep a Changelog，版本遵循 SemVer。
 
+## v0.7.1 - 2026-11-29
+
+### Fixed
+- 腾讯云账号勾选 `stream` 但没填 AppId 时不再启动失败：降级为告警，实时流不可用但 `short` / `file` 正常服务。此前该校验会让存量配置（有 stream 能力、无 AppId）在启动阶段 fail-fast，导致生产容器反复重启、`/health` 永不就绪。
+- 新增回归测试：缺 AppId 的 stream 账号须能正常完成 Engine 初始化。
+
 ## v0.7.0 - 2026-11-28
 
 ### Added

@@ -68,6 +68,29 @@ def test_cloud_provider_cannot_be_unlimited() -> None:
         parse_config_data(data, source_path=Path("providers.yaml"), env=dict(FAKE_ENV))
 
 
+def test_tencent_stream_without_app_id_does_not_break_startup(tmp_path: Path) -> None:
+    """勾了 stream 但没填 AppId 只应告警，不能让 short/file 账号把整个网关启动打挂。"""
+    import asyncio
+
+    engine = build_engine(
+        tmp_path,
+        providers=[
+            tenant_provider(
+                "acc1",
+                capabilities=("short", "file", "stream"),
+                secrets={"SECRET_ID": "AKIDtest", "SECRET_KEY": "testkey"},
+            )
+        ],
+    )
+    try:
+        spec = engine.snapshot().find("acc1")
+        assert spec is not None
+        assert spec.supports("short") and spec.supports("file")
+        assert not spec.secrets.get("APP_ID")
+    finally:
+        asyncio.run(engine.aclose())
+
+
 def test_provider_crud_optimistic_lock(tmp_path: Path) -> None:
     """细粒度 provider 接口也必须有真正的乐观锁，旧版本号写入必须 409。"""
     from asr_gateway.errors import Conflict

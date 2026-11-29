@@ -433,7 +433,12 @@ def _parse_provider(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> Prov
                 "请在控制台「提供商账号」页直填。缺失即 fail-fast：绝不用空密钥继续运行。"
             )
         if ptype == "tencent" and "stream" in caps and not str(secrets.get("APP_ID", "")).strip():
-            raise ConfigError(f"账号 {name}（type=tencent）勾选了 stream，必须填写腾讯云 AppId")
+            # AppId 只在实时 WS 签名 URL 里用到。缺它只应让 stream 不可用，
+            # 不能让整个网关启动失败（short/file 完全不依赖它）。
+            logger.warning(
+                "账号 %s 勾选了 stream 但未填写 AppId：实时识别不可用，short/file 不受影响；"
+                "请在控制台「提供商账号」页补填 AppId", name
+            )
         if ptype == "baidu" and "stream" in caps and not str(secrets.get("APP_ID", "")).strip().isdigit():
             raise ConfigError(f"账号 {name}（type=baidu）的 APP_ID 必须为纯数字，得到 {secrets.get('APP_ID')!r}")
     return ProviderSpec(
