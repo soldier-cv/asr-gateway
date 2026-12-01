@@ -22,6 +22,7 @@ DEFAULT_SETTINGS_RAW: dict[str, Any] = {
     "max_upload_mb": 100.0,
     "request_timeout_seconds": 60.0,
     "audit_retention_days": 30,
+    "usage_retention_days": 90,
     "reconcile": {
         "enabled": True,
         "interval_hours": 24.0,

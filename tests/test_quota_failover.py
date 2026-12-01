@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from asr_gateway.errors import ErrorCode, QuotaExceeded, RemoteQuotaExhausted
@@ -174,12 +176,14 @@ def test_reconcile_raises_high_water_and_never_gives_quota_back(tmp_path):
         settings={"reconcile": {"enabled": True}},
     )
     month = current_billing_month()
+    # 对账写入 day 所在账期；用例必须与 month 同月，否则跨月后断言会失效。
+    day = date.today().replace(day=16).isoformat()
     engine.store.record_usage(
         provider="tencent-acc1", biz="stream", billing_month=month, unit="second", amount=10
     )
     behavior("tencent-acc1", remote_usage={"stream": 100.0, "file": None})
 
-    first = run(engine.reconciler.run_once(day="2026-11-16"))
+    first = run(engine.reconciler.run_once(day=day))
     stream_row = next(row for row in first["results"] if row["biz"] == "stream")
     assert stream_row["remote_biz"] == "asr_rt"
     assert stream_row["local_would_be_lower"] is True
@@ -188,7 +192,7 @@ def test_reconcile_raises_high_water_and_never_gives_quota_back(tmp_path):
     assert file_row.get("skipped")
 
     behavior("tencent-acc1", remote_usage={"stream": 40.0})
-    second = run(engine.reconciler.run_once(day="2026-11-16"))
+    second = run(engine.reconciler.run_once(day=day))
     stream_again = next(row for row in second["results"] if row["biz"] == "stream")
     assert stream_again["local_would_be_lower"] is False
     assert engine.quota.usage_base("tencent-acc1", "stream", month) == 100.0

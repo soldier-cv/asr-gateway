@@ -165,6 +165,7 @@ curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 - 访问日志：每个 HTTP 请求以 `method/path/status/ms/ip` 打到 stdout。
 - 审计日志：登录（含失败）、令牌增删改、配置保存、测活、改密、日志清理写入 `audit_log` 表，控制台「日志审计」页可查。
 - 保留策略：`settings.audit_retention_days`（默认 30，<=0 不清理）在启动时清理过期审计日志；也可在审计页手动清理。
+- 调用流水保留策略：`settings.usage_retention_days`（默认 90，<=0 不清理）在启动与配置热重载时回收过期 `token_usage`；当前计费月的流水永不删除（令牌月度额度以此为准），也可在「用量报表」页手动清理。
 - 安全响应头：所有响应带 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Content-Security-Policy`。
 
 ### 存储与 schema

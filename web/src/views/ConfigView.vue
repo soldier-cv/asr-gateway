@@ -30,7 +30,7 @@
           </div>
         </div>
         <div class="card-body">
-          <div class="grid-2">
+          <div class="grid-3">
             <div class="field">
               <span class="field-label">额度用尽策略</span>
               <AppSelect v-model="draft.on_quota_exhausted" :options="policyOptions" />
@@ -39,6 +39,11 @@
               <label class="field-label" for="cfg-audit-days">审计日志自动保留天数</label>
               <input id="cfg-audit-days" v-model.number="draft.audit_retention_days" type="number" min="0" step="1">
               <p class="field-hint">0 表示不自动清理；保存后立即按此天数清理历史审计日志。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cfg-usage-days">调用流水自动保留天数</label>
+              <input id="cfg-usage-days" v-model.number="draft.usage_retention_days" type="number" min="0" step="1">
+              <p class="field-hint">0 表示不自动清理；当前计费月流水受保护，不受清理影响。</p>
             </div>
           </div>
         </div>
@@ -194,6 +199,7 @@ const draft = reactive({
   request_timeout_seconds: 60,
   max_upload_mb: 100,
   audit_retention_days: 30,
+  usage_retention_days: 90,
   reconcile_enabled: true,
   reconcile_interval_hours: 24,
   short_per_call: 1,
@@ -219,6 +225,7 @@ function applyFromSettings(s) {
   draft.request_timeout_seconds = s.request_timeout_seconds ?? 60
   draft.max_upload_mb = s.max_upload_mb ?? 100
   draft.audit_retention_days = s.audit_retention_days ?? 30
+  draft.usage_retention_days = s.usage_retention_days ?? 90
   draft.reconcile_enabled = rec.enabled !== false
   draft.reconcile_interval_hours = rec.interval_hours ?? 24
   draft.short_per_call = b.short_per_call ?? 1
@@ -267,6 +274,7 @@ async function save() {
         request_timeout_seconds: Number(draft.request_timeout_seconds),
         max_upload_mb: Number(draft.max_upload_mb),
         audit_retention_days: Number(draft.audit_retention_days),
+        usage_retention_days: Number(draft.usage_retention_days),
         reconcile: {
           enabled: !!draft.reconcile_enabled,
           interval_hours: Number(draft.reconcile_interval_hours),

@@ -13,6 +13,14 @@
           </svg>
           <span>刷新</span>
         </button>
+        <button type="button" class="btn btn-danger" :disabled="purgeBusy" @click="purgeOpen = true">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6" />
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+            <path d="M10 11v6M14 11v6" />
+          </svg>
+          <span>清理过期流水</span>
+        </button>
       </div>
     </header>
 
@@ -211,15 +219,43 @@
         </div>
       </section>
     </div>
+
+    <!-- 清理过期调用流水弹窗 -->
+    <AppDialog v-model:open="purgeOpen" title="清理过期调用流水" size="sm" :dismissible="!purgeBusy">
+      <div class="banner" data-tone="warning">
+        <div class="banner-content">
+          <span>该操作将永久删除超过保留天数的历史调用流水，且无法恢复。当前计费月的流水受保护，不会被删除。</span>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="usage-purge-days">保留最近天数 <span class="req">*</span></label>
+        <input id="usage-purge-days" v-model.number="usageRetentionDays" type="number" min="1" step="1">
+        <p class="field-hint">早于 {{ usageRetentionDays || 90 }} 天前的流水将被清除。</p>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-outlined" autofocus :disabled="purgeBusy" @click="purgeOpen = false">取消</button>
+        <button type="button" class="btn btn-danger-filled" :disabled="purgeBusy" @click="confirmPurge">
+          {{ purgeBusy ? '清理中…' : '确认清理' }}
+        </button>
+      </template>
+    </AppDialog>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
-import { get } from '../api'
+import { ref, computed, onMounted, inject } from 'vue'
+import { get, del } from '../api'
 import { CAPABILITIES, capabilityLabel, providerTypeLabel, quotaUnitLabel, formatNumber } from '../labels'
+import AppDialog from '../components/AppDialog.vue'
 import AppSelect from '../components/AppSelect.vue'
 import TrendChart from '../components/TrendChart.vue'
+
+const notify = inject('notify', () => {})
+
+const purgeOpen = ref(false)
+const purgeBusy = ref(false)
+const usageRetentionDays = ref(90)
 
 const tab = ref('calls')
 const days = ref(30)
@@ -298,6 +334,21 @@ async function refreshAll() {
     error.value = err.message
   }
   await loadCalls()
+}
+
+async function confirmPurge() {
+  purgeBusy.value = true
+  try {
+    const days = Math.max(1, Number(usageRetentionDays.value) || 90)
+    const r = await del(`/admin/api/usage?retention_days=${days}`)
+    purgeOpen.value = false
+    notify(`已清理 ${r.removed} 条过期调用流水`, 'success')
+    await refreshAll()
+  } catch (err) {
+    notify(err.message, 'error')
+  } finally {
+    purgeBusy.value = false
+  }
 }
 
 onMounted(refreshAll)

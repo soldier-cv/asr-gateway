@@ -67,6 +67,7 @@ export const AUDIT_ACTIONS = {
   'provider.probe': '账号测活',
   'provider.recognition_test': '识别测试',
   'audit.purge': '清理过期日志',
+  'usage.purge': '清理过期调用流水',
 }
 
 export function actionLabel(action) {

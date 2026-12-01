@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .engine import Engine, get_engine, set_engine
 from .errors import BadRequest, ErrorCode, Forbidden, GatewayError, NotFound, Unauthorized
+from .quota import current_billing_month
 from .tokens import parse_bearer, parse_create, parse_patch
 from .admin_auth import SESSION_COOKIE
 
@@ -153,6 +154,13 @@ def create_app(
                 engine.store.purge_audit(before=cutoff)
             except Exception:  # noqa: BLE001
                 logger.debug("清理过期审计日志失败", exc_info=True)
+        # 调用流水保留策略：当前账期的流水是令牌月额度依据，永不删除，只回收历史账期。
+        if settings.usage_retention_days > 0:
+            cutoff = int(time.time()) - settings.usage_retention_days * 86400
+            try:
+                engine.store.purge_token_usage(before=cutoff, keep_month=current_billing_month())
+            except Exception:  # noqa: BLE001
+                logger.debug("清理过期调用流水失败", exc_info=True)
         # SIGHUP → 立即重载 providers.yaml（也可靠每请求 mtime 检测）
         try:
             import asyncio
@@ -823,6 +831,24 @@ def create_app(
         if dimension not in ("token", "business"):
             raise BadRequest("dimension 只能是 token 或 business")
         return _calls_report(engine, days=days, dimension=dimension, token_id=token_id)
+
+    @app.delete("/admin/api/usage")
+    async def purge_usage(
+        request: Request,
+        engine: Engine = Depends(require_admin),
+        retention_days: int = 90,
+    ) -> dict[str, Any]:
+        """手动清理过期调用流水；当前计费月受保护，不影响令牌月度额度。"""
+        if retention_days < 1:
+            raise BadRequest("retention_days 至少为 1")
+        keep_month = current_billing_month()
+        before = int(time.time()) - int(retention_days) * 86400
+        removed = engine.store.purge_token_usage(before=before, keep_month=keep_month)
+        _audit(
+            request, engine, "usage.purge",
+            detail={"retention_days": retention_days, "removed": removed, "keep_month": keep_month},
+        )
+        return {"removed": removed, "retention_days": retention_days, "keep_month": keep_month}
 
     @app.post("/admin/api/providers/{name}/probe")
     async def probe_provider(

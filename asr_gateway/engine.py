@@ -15,7 +15,7 @@ from typing import Any
 from .config import ConfigManager, PoolConfig, default_config_path, load_dotenv
 from .db import ConfigVersionConflict, Store
 from .providers import ProviderRegistry
-from .quota import QuotaManager
+from .quota import QuotaManager, current_billing_month
 from .reconcile import Reconciler
 from .router import Router
 from .service import ASRService
@@ -87,6 +87,7 @@ class Engine:
         self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)
         pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
         self._audit_retention_days = pool.settings.audit_retention_days
+        self._usage_retention_days = pool.settings.usage_retention_days
         # 计价规则从当前配置动态读取，配置面板保存后立即生效（热重载感知）。
         self.tokens = TokenService(
             self.store,
@@ -165,6 +166,18 @@ class Engine:
                         self.store.purge_audit(before=int(time.time()) - retention * 86400)
                     except Exception:  # noqa: BLE001 - 清理失败不影响配置生效
                         logger.debug("热重载后清理过期审计日志失败", exc_info=True)
+            # 调用流水保留天数同样支持页面改后立即生效；当前账期始终受保护。
+            usage_retention = pool.settings.usage_retention_days
+            if usage_retention != self._usage_retention_days:
+                self._usage_retention_days = usage_retention
+                if usage_retention > 0:
+                    try:
+                        self.store.purge_token_usage(
+                            before=int(time.time()) - usage_retention * 86400,
+                            keep_month=current_billing_month(),
+                        )
+                    except Exception:  # noqa: BLE001 - 清理失败不影响配置生效
+                        logger.debug("热重载后清理过期调用流水失败", exc_info=True)
             logger.info("配置热重载完成：providers=%s", [p.name for p in pool.providers])
         return reloaded
 

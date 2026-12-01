@@ -204,6 +204,7 @@ class Settings:
     max_upload_mb: float = 100.0
     request_timeout_seconds: float = 60.0
     audit_retention_days: int = 30  # 审计日志保留天数，<=0 表示不自动清理
+    usage_retention_days: int = 90  # 调用流水保留天数，<=0 表示不自动清理（当前账期永不删）
     reconcile: ReconcileSettings = field(default_factory=ReconcileSettings)
     token_billing: TokenBilling = field(default_factory=TokenBilling)
 
@@ -341,6 +342,7 @@ def _parse_settings(raw: Any) -> Settings:
             raw.get("request_timeout_seconds", 60.0), field_name="request_timeout_seconds"
         ),
         audit_retention_days=int(_as_number(raw.get("audit_retention_days", 30.0), field_name="audit_retention_days")),
+        usage_retention_days=int(_as_number(raw.get("usage_retention_days", 90.0), field_name="usage_retention_days")),
         reconcile=reconcile,
         token_billing=billing,
     )
@@ -734,6 +736,7 @@ def pool_to_raw(pool: PoolConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]
         "max_upload_mb": s.max_upload_mb,
         "request_timeout_seconds": s.request_timeout_seconds,
         "audit_retention_days": s.audit_retention_days,
+        "usage_retention_days": s.usage_retention_days,
         "reconcile": {
             "enabled": s.reconcile.enabled,
             "interval_hours": s.reconcile.interval_hours,

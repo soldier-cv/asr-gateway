@@ -872,6 +872,20 @@ class Store:
         with self._lock, self._session() as s:
             return int(s.execute(delete(AuditLog).where(AuditLog.created_at < int(before))).rowcount or 0)
 
+    def purge_token_usage(self, *, before: int, keep_month: str | None = None) -> int:
+        """清理指定时间之前的调用流水，返回删除条数。
+
+        keep_month（当前计费月）的记录永不删除：令牌月度额度直接由 token_usage 按账期求和，
+        删掉当月流水等于凭空把已用额度清零。历史账期已不再参与准入判断，可安全回收。
+        """
+        from .orm import TokenUsage
+
+        stmt = delete(TokenUsage).where(TokenUsage.created_at < int(before))
+        if keep_month:
+            stmt = stmt.where(TokenUsage.billing_month != keep_month)
+        with self._lock, self._session() as s:
+            return int(s.execute(stmt).rowcount or 0)
+
     # -- 维护 ---------------------------------------------------------------
     def checkpoint(self) -> None:
         """sqlite：把 WAL 收进主库；其余数据库无操作。"""
