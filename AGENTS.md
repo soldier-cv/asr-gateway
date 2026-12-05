@@ -1,5 +1,8 @@
 # asr-gateway — Agent 工作规约
 
+技能入口：先读 `skill-ops`，再读 `dev-commons`，再读 `app-backend`（技能包 github.com/soldier-cv/skills）。
+提交钩子：clone 后执行 `git config core.hooksPath .githooks`（中文提交说明由 commit-msg 钩子检查）。
+
 ## 0. 项目定位
 多厂商 ASR 网关：调用方只认统一 API 与一个 Key，用哪家厂商由服务端配置决定。内网服务，Woodpecker 构建镜像推内网 registry，compose 部署。分支 `main`。
 
@@ -14,7 +17,7 @@
 
 ## 2. 硬规则
 - 不许修改 `tokens` 表以外的凭证真相源；旧 `api_keys` 已废弃，禁止再引入双表双写。
-- 不许在页面 UI 堆需求/实现说明文字（见 `project-repo-standards` §0.2）；说明写注释与 README。
+- 不许在页面 UI 堆需求/实现说明文字；说明写注释与 README。
 - 不许手写散落 DDL 或在启动热路径自愈 schema；schema 变更走 Alembic 迁移（见 `migrations/`）。
 - 任何对 `/admin/api/*` 的改动必须保持：数据面凭证 403、未认证 401。
 
