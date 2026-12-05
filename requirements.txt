@@ -12,4 +12,6 @@ pytest>=8.0
 #   MySQL:      pymysql>=1.1           （DATABASE_URL=mysql+pymysql://...）
 sqlalchemy>=2.0
 pyyaml>=6.0
+# 提供商密钥落库加密（ASR_SECRETS_KEY，AES-256-GCM）
+cryptography>=42
 alembic>=1.13

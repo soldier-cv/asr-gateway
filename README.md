@@ -171,6 +171,7 @@ curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 ### 存储与 schema
 
 - 调用方凭证唯一真相源是 `tokens` 表，库内只存 sha256 与明文前 8 位。
+- 控制台「提供商账号」页填写的云厂商密钥存在 `provider_configs.secrets_ref`。配置 `ASR_SECRETS_KEY`（`v1:<base64 32 字节>`，放 env、离线备份）后以 AES-256-GCM 加密入库，AAD 绑定提供商名称；不配则保持明文并告警（兼容旧部署）。启动时自动把明文 / 旧版本密文换成当前密钥；`python -m asr_gateway.secret_box status|reencrypt` 可查看与手动重加密。轮换：新密钥放 `ASR_SECRETS_KEY`、旧密钥挪到 `ASR_SECRETS_KEY_OLD` → 重启 → `status` 显示 `pending: 0` 后删掉旧密钥。库里有某版本密文但没配对应密钥时，启动会明确报出缺哪个版本。
 - `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；schema 版本以 Alembic 的 `alembic_version` 为准，旧库里的 `schema_version` 表仅为兼容读取保留，不作为迁移依据。
 - YAML 解析统一用 PyYAML（硬依赖），不再自带手写解析器。
 

@@ -11,7 +11,8 @@ from asr_gateway.orm import Base  # noqa: F401 - 确保所有模型已注册到 
 
 config = context.config
 if config.config_file_name:
-    fileConfig(config.config_file_name)
+    # 不要停用已存在的 logger：否则跑完迁移后 asr_gateway.* 的日志（含密钥告警）全部静默
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

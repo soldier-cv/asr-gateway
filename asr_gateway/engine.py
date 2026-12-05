@@ -84,6 +84,7 @@ class Engine:
         engine_db_path = db_path or DEFAULT_DATABASE_PATH
         self.store = Store(engine_db_path)
         self.store.init_schema()
+        self._migrate_provider_secrets()
         self.config = ConfigManager(config_path or default_config_path(), env=env, store=self.store)
         pool = self.config.load()  # fail-fast：配置非法 / 缺密钥 → 启动即失败
         self._audit_retention_days = pool.settings.audit_retention_days
@@ -339,6 +340,22 @@ class Engine:
         if len(next_providers) == len(current_providers):
             raise NotFound(f"账号 {name} 不存在")
         return self._apply_config(current_settings, next_providers, expected_version=expected_version)
+
+    def _migrate_provider_secrets(self) -> None:
+        """配了 ASR_SECRETS_KEY 时，把明文 / 旧版本加密的提供商密钥换成当前版本密文（条件更新，可重复执行）。"""
+        from . import secret_box
+
+        status = self.store.secrets_status()
+        if status["unreadable"]:
+            # 不在这里抛：随后 config.load() 读到解不开的行会带着缺哪个版本的提示失败
+            logger.error("提供商密钥有 %s 行解不开：请把对应版本补回 %s", status["unreadable"], secret_box.ENV_KEY_OLD)
+            return
+        if status["activeVersion"] and status["pending"]:
+            result = self.store.reencrypt_secrets()
+            logger.info(
+                "提供商密钥已用 %s 主密钥重新加密 %s 行（待重加密 %s）",
+                status["activeVersion"], result["updated"], result["status"]["pending"],
+            )
 
     def reload_config(self) -> dict[str, Any]:
         """显式触发一次配置重载并返回最新快照。"""
