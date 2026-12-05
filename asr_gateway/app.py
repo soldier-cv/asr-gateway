@@ -756,6 +756,15 @@ def create_app(
         )
         return JSONResponse(result, status_code=201)
 
+    @app.get("/admin/api/providers/{name}/secrets")
+    async def reveal_provider_secrets(
+        name: str, request: Request, engine: Engine = Depends(require_admin)
+    ) -> dict[str, Any]:
+        """控制台点「眼睛 / 复制」时取密钥全文。仅登录管理员；审计只记字段名，不记明文。"""
+        secrets = engine.get_provider_secrets(name)
+        _audit(request, engine, "provider.secret_reveal", target=name, detail={"fields": sorted(secrets)})
+        return {"name": name, "secrets": secrets}
+
     @app.put("/admin/api/providers/{name}")
     async def update_provider(
         name: str, request: Request, engine: Engine = Depends(require_admin)

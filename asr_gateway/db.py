@@ -46,7 +46,7 @@ class ConfigVersionConflict(Exception):
 
 
 def _encode_secrets_ref(value: Any, name: str = "") -> str | None:
-    """页面直填的密钥对象序列化为 JSON；配置了 ASR_SECRETS_KEY 时加密入库（AAD 绑定提供商名称）。"""
+    """页面直填的密钥对象序列化为 JSON 后用 ASR_SECRETS_KEY 加密入库（AAD 绑定提供商名称）。"""
     if not value:
         return None
     if not isinstance(value, Mapping):
@@ -55,7 +55,7 @@ def _encode_secrets_ref(value: Any, name: str = "") -> str | None:
 
 
 def _decode_secrets_ref(value: str | None, name: str = "") -> Any:
-    """还原页面直填的密钥对象；兼容旧的明文 JSON。"""
+    """解密还原页面直填的密钥对象。"""
     if not value:
         return None
     return json.loads(secret_box.unseal(name, value))
@@ -553,58 +553,6 @@ class Store:
             version_row = s.get(ConfigMeta, "revision")
             version = int(version_row.value) if version_row is not None else 0
         return settings, providers, version
-
-    def secrets_status(self) -> dict[str, Any]:
-        """提供商密钥的加密统计：当前版本、各版本行数、明文行数、待重加密、解不开（只有数字，不含密钥）。"""
-        keyring = secret_box.load_keyring()
-        by_version: dict[str, int] = {}
-        plaintext = 0
-        with self._session() as s:
-            for value in s.execute(select(ProviderConfig.secrets_ref)).scalars():
-                if not value:
-                    continue
-                version = secret_box.encrypted_version(value)
-                if version is None:
-                    plaintext += 1
-                else:
-                    by_version[f"v{version}"] = by_version.get(f"v{version}", 0) + 1
-        active = keyring.active_version
-        pending = (plaintext if active is not None else 0) + sum(
-            n for v, n in by_version.items() if active is not None and v != f"v{active}"
-        )
-        unreadable = sum(n for v, n in by_version.items() if int(v[1:]) not in keyring.keys)
-        return {
-            "activeVersion": f"v{active}" if active is not None else None,
-            "loadedVersions": [f"v{v}" for v in sorted(keyring.keys)],
-            "plaintext": plaintext,
-            "byVersion": by_version,
-            "pending": pending,
-            "unreadable": unreadable,
-        }
-
-    def reencrypt_secrets(self) -> dict[str, Any]:
-        """用当前主密钥重写明文 / 旧版本密文的行。条件更新（值没被别人改过才写），不动配置版本号。"""
-        keyring = secret_box.load_keyring()
-        if keyring.active_version is None:
-            raise secret_box.SecretsKeyError(f"未配置 {secret_box.ENV_KEY}，无法加密")
-        updated, failed = 0, []
-        with self._lock, self._session() as s:
-            rows = s.execute(select(ProviderConfig.name, ProviderConfig.secrets_ref)).all()
-            for name, value in rows:
-                if not value or secret_box.encrypted_version(value) == keyring.active_version:
-                    continue
-                try:
-                    plain = secret_box.unseal(name, value, keyring)
-                except secret_box.SecretsKeyError:
-                    failed.append(name)
-                    continue
-                result = s.execute(
-                    update(ProviderConfig)
-                    .where(ProviderConfig.name == name, ProviderConfig.secrets_ref == value)
-                    .values(secrets_ref=secret_box.seal(name, plain, keyring))
-                )
-                updated += int(result.rowcount or 0)
-        return {"updated": updated, "failed": failed, "status": self.secrets_status()}
 
     def save_config(
         self, settings: dict[str, Any], providers: list[dict[str, Any]], *,

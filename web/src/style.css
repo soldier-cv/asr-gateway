@@ -483,6 +483,15 @@ input:disabled {
   height: 30px;
 }
 
+/* 眼睛 + 复制两个按钮 */
+.input-wrap.two-btn input {
+  padding-right: 72px;
+}
+
+.input-wrap.two-btn .input-suffix-btn.eye {
+  right: 36px;
+}
+
 .search-wrap {
   position: relative;
   display: flex;

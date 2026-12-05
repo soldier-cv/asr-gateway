@@ -90,3 +90,25 @@ def test_inline_secrets_masked_on_read_and_preserved_on_blank_update(tmp_path, m
         assert spec2 is not None
         assert spec2.priority == 5
         assert spec2.secrets["SECRET_KEY"] == "secret-inline"
+
+
+def test_reveal_secrets_for_copy_requires_admin_and_audits_without_plaintext(tmp_path, monkeypatch):
+    """控制台「眼睛 / 复制」：登录管理员可取全文；未登录 401；审计只记字段名。"""
+    app = _make_app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        cookies = admin_cookies(client)
+        cfg = client.get("/admin/api/config", cookies=cookies).json()
+        providers = cfg["providers"]
+        providers[0]["secrets"] = {"SECRET_ID": "AKID-reveal", "SECRET_KEY": "secret-reveal-0001", "APP_ID": "1300000000"}
+        assert client.put("/admin/api/config", cookies=cookies, json={"settings": cfg["settings"], "providers": providers}).status_code == 200
+
+        assert client.get("/admin/api/providers/tencent-acc1/secrets").status_code == 401
+        resp = client.get("/admin/api/providers/tencent-acc1/secrets", cookies=cookies)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["secrets"]["SECRET_KEY"] == "secret-reveal-0001"
+        assert client.get("/admin/api/providers/nope/secrets", cookies=cookies).status_code == 404
+
+        audit = client.get("/admin/api/audit", cookies=cookies).json()
+        text = str(audit)
+        assert "provider.secret_reveal" in text
+        assert "secret-reveal-0001" not in text

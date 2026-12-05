@@ -174,7 +174,7 @@ def _write_smoke_tree(tmp_path: Path) -> None:
         ],
         settings={"reconcile": {"enabled": False}},
     )
-    lines = [f"ASR_GATEWAY_API_KEY={SMOKE_KEY}"]
+    lines = [f"ASR_GATEWAY_API_KEY={SMOKE_KEY}", "ASR_SECRETS_KEY=v1:" + "A" * 43 + "="]
     lines.extend(f"{key}={value}" for key, value in FAKE_SECRETS.items())
     (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
 

@@ -212,7 +212,7 @@
                   <span>SecretId <span class="req" v-if="!hasConfiguredSecret('SECRET_ID')">*</span></span>
                   <span v-if="hasConfiguredSecret('SECRET_ID')" class="opt">已配置</span>
                 </label>
-                <div class="input-wrap">
+                <div class="input-wrap two-btn">
                   <input
                     id="tc-sid"
                     v-model="form.secrets.SECRET_ID"
@@ -220,9 +220,14 @@
                     autocomplete="new-password"
                     :placeholder="hasConfiguredSecret('SECRET_ID') ? '留空保持原 SecretId 不变' : '腾讯云 SecretId'"
                   >
-                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                  <button type="button" class="btn-icon input-suffix-btn eye" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" title="查看全文" @click="toggleSecret">
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn-icon input-suffix-btn" aria-label="复制" title="复制" @click="copySecret('SECRET_ID')">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" />
                     </svg>
                   </button>
                 </div>
@@ -232,7 +237,7 @@
                   <span>SecretKey <span class="req" v-if="!hasConfiguredSecret('SECRET_KEY')">*</span></span>
                   <span v-if="hasConfiguredSecret('SECRET_KEY')" class="opt">已配置</span>
                 </label>
-                <div class="input-wrap">
+                <div class="input-wrap two-btn">
                   <input
                     id="tc-skey"
                     v-model="form.secrets.SECRET_KEY"
@@ -240,9 +245,14 @@
                     autocomplete="new-password"
                     :placeholder="hasConfiguredSecret('SECRET_KEY') ? '留空保持原 SecretKey 不变' : '腾讯云 SecretKey'"
                   >
-                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                  <button type="button" class="btn-icon input-suffix-btn eye" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" title="查看全文" @click="toggleSecret">
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn-icon input-suffix-btn" aria-label="复制" title="复制" @click="copySecret('SECRET_KEY')">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" />
                     </svg>
                   </button>
                 </div>
@@ -294,7 +304,7 @@
                   <span>API Key <span class="req" v-if="!hasConfiguredSecret('API_KEY')">*</span></span>
                   <span v-if="hasConfiguredSecret('API_KEY')" class="opt">已配置</span>
                 </label>
-                <div class="input-wrap">
+                <div class="input-wrap two-btn">
                   <input
                     id="bd-ak"
                     v-model="form.secrets.API_KEY"
@@ -302,9 +312,14 @@
                     autocomplete="new-password"
                     :placeholder="hasConfiguredSecret('API_KEY') ? '留空保持原 API Key 不变' : '百度 API Key'"
                   >
-                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                  <button type="button" class="btn-icon input-suffix-btn eye" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" title="查看全文" @click="toggleSecret">
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn-icon input-suffix-btn" aria-label="复制" title="复制" @click="copySecret('APP_ID')">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" />
                     </svg>
                   </button>
                 </div>
@@ -314,7 +329,7 @@
                   <span>Secret Key <span class="req" v-if="!hasConfiguredSecret('SECRET_KEY')">*</span></span>
                   <span v-if="hasConfiguredSecret('SECRET_KEY')" class="opt">已配置</span>
                 </label>
-                <div class="input-wrap">
+                <div class="input-wrap two-btn">
                   <input
                     id="bd-sk"
                     v-model="form.secrets.SECRET_KEY"
@@ -322,9 +337,14 @@
                     autocomplete="new-password"
                     :placeholder="hasConfiguredSecret('SECRET_KEY') ? '留空保持原 Secret Key 不变' : '百度 Secret Key'"
                   >
-                  <button type="button" class="btn-icon input-suffix-btn" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" @click="showSecret = !showSecret">
+                  <button type="button" class="btn-icon input-suffix-btn eye" :aria-label="showSecret ? '隐藏密钥' : '显示密钥'" title="查看全文" @click="toggleSecret">
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn-icon input-suffix-btn" aria-label="复制" title="复制" @click="copySecret('SECRET_KEY')">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" />
                     </svg>
                   </button>
                 </div>
@@ -514,6 +534,47 @@ const activeCapList = computed(() =>
   CAPABILITIES.filter((c) => isCapSupported(c.key) && form.caps[c.key])
 )
 
+/** 已保存的密钥是否已从服务端取回全文（编辑时点眼睛 / 复制才取，每次打开抽屉只取一次） */
+const secretsLoaded = ref(false)
+
+async function loadSavedSecrets() {
+  if (secretsLoaded.value || !editing.value || !form.secretsConfigured.length) return
+  const r = await get(`/admin/api/providers/${encodeURIComponent(editing.value.name)}/secrets`)
+  for (const k of Object.keys(form.secrets)) {
+    if (!form.secrets[k] && r.secrets && r.secrets[k]) form.secrets[k] = String(r.secrets[k])
+  }
+  secretsLoaded.value = true
+}
+
+/** 眼睛：默认掩码显示，点开时把已保存的密钥全文填进输入框 */
+async function toggleSecret() {
+  if (!showSecret.value) {
+    try {
+      await loadSavedSecrets()
+    } catch (err) {
+      notify(err.message, 'error')
+      return
+    }
+  }
+  showSecret.value = !showSecret.value
+}
+
+/** 复制：输入框为空且已保存过时先取回全文 */
+async function copySecret(key) {
+  try {
+    await loadSavedSecrets()
+    const value = form.secrets[key]
+    if (!value) {
+      notify('还没有填写这个密钥', 'error')
+      return
+    }
+    await navigator.clipboard.writeText(value)
+    notify('已复制到剪贴板', 'success')
+  } catch (err) {
+    notify(err.message || '复制失败', 'error')
+  }
+}
+
 function hasConfiguredSecret(key) {
   return !!(editing.value && form.secretsConfigured.includes(key))
 }
@@ -675,6 +736,7 @@ function openNew() {
   Object.assign(form, emptyForm())
   dialogError.value = ''
   showSecret.value = false
+  secretsLoaded.value = false
   drawerOpen.value = true
 }
 
@@ -683,6 +745,7 @@ function openEdit(p) {
   Object.assign(form, toForm(p))
   dialogError.value = ''
   showSecret.value = false
+  secretsLoaded.value = false
   drawerOpen.value = true
 }
 

@@ -5,13 +5,16 @@
 ## Unreleased - 2026-12-05
 
 ### Security
-- 提供商内联密钥落库加密：新增可选 `ASR_SECRETS_KEY` / `ASR_SECRETS_KEY_OLD`（AES-256-GCM，AAD 绑定提供商名称，新增依赖 `cryptography`）。不配时照旧明文并告警一次；配上后启动自动加密已有明文行，换主密钥时启动自动重加密；`python -m asr_gateway.secret_box status|reencrypt`。
+- 提供商内联密钥落库加密：`ASR_SECRETS_KEY` 必填（AES-256-GCM，AAD 绑定提供商名称，新增依赖 `cryptography`），没配拒绝启动并给出生成命令。本地开发阶段不做兼容：不读明文行、不做启动迁移、不做双钥轮换 / 重加密命令；换主密钥后指明哪个账号需重新填写。
+
+### Added
+- 控制台「提供商账号」页密钥：默认掩码，点眼睛看全文、点复制一键复制。新增 `GET /admin/api/providers/{name}/secrets`（仅登录管理员，审计 `provider.secret_reveal` 只记字段名）。
 
 ### Fixed
 - Alembic `env.py` 的 `fileConfig` 默认会停用已存在的 logger，导致启动跑完迁移后 `asr_gateway.*` 的日志全部静默；改为 `disable_existing_loggers=False`。
 
 ### Changed
-- `.env.example` 补充 `ASR_SECRETS_KEY(_OLD)` 与 compose 用的 `PORT` / `IMAGE_TAG` 说明。
+- `.env.example` 补充 `ASR_SECRETS_KEY` 与 compose 用的 `PORT` / `IMAGE_TAG` 说明。
 
 ## v0.8.0 - 2026-12-01
 

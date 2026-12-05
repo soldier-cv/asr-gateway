@@ -36,6 +36,8 @@ _PROXY_VARS = (
 # 代理隔离用例注入的哨兵。本机真实代理不是这个地址；用例结束后不许留下它。
 _PROXY_SENTINEL = "http://127.0.0.1:7890"
 
+TEST_SECRETS_KEY = "v1:" + "A" * 43 + "="
+
 
 def _assert_proxy_env_restored() -> None:
     for key in _PROXY_VARS:
@@ -79,5 +81,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, isolate_shared_process_state: Non
     monkeypatch.delenv("ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("ADMIN_USERNAME", raising=False)
     monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    # 提供商密钥加密主密钥是必填项；测试统一给一把固定的（测试专用，非真实密钥）
+    monkeypatch.setenv("ASR_SECRETS_KEY", TEST_SECRETS_KEY)
     yield
     support.reset_fakes()
