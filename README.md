@@ -149,7 +149,7 @@ curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 
 `last_used_at` 在鉴权成功后由后台线程批量写入，不放在音频转发循环里。
 
-数据面令牌调用 `GET /usage` 时，令牌与业务明细按自身收敛，不暴露他人令牌名称/前缀/额度；厂商额度池为只读摘要。完整明细与管理操作只在管理面。
+数据面 `GET /usage` 只列本令牌的 `tokens` 明细；`businesses` 保留所属业务下所有令牌的合计，不列其他令牌的名称、前缀或逐枚额度。业务汇总不是共享余额，准入仍按本令牌单独判断。厂商额度池为只读摘要，完整明细与管理操作只在管理面。
 
 ### 两套权限，完全分开
 
@@ -174,6 +174,14 @@ curl -s -b cookies.txt http://127.0.0.1:8720/admin/api/tokens
 - 控制台「提供商账号」页填写的云厂商密钥存在 `provider_configs.secrets_ref`，用 `ASR_SECRETS_KEY`（必填，`v1:<base64 32 字节>`，放 env、务必备份）以 AES-256-GCM 加密入库，AAD 绑定提供商名称；没配主密钥拒绝启动并给出生成命令。页面默认掩码，点眼睛看全文、点复制一键复制（`GET /admin/api/providers/{name}/secrets`，仅登录管理员，审计 `provider.secret_reveal` 只记字段名）。只用一把主密钥：换了之后启动会指明哪个账号的密钥解不开，重新填写即可。
 - `token_usage.token_id`、`admin_sessions.username` 有外键级联约束；schema 版本以 Alembic 的 `alembic_version` 为准，旧库里的 `schema_version` 表仅为兼容读取保留，不作为迁移依据。
 - YAML 解析统一用 PyYAML（硬依赖），不再自带手写解析器。
+
+#### 首次切换到按请求预占（Alembic `8ad5a9a20d45`）
+
+预占点数、厂商额度和实时槽位改用 `reservation_leases`。正常结束即结算或释放，活跃请求每 30 秒续租，实例异常退出后未续租的占用自最后一次续租起 120 秒过期。不要通过清空整张表恢复槽位。
+
+- 迁移只建新表和索引，不清理旧版聚合计数、登录计数或计费流水。旧进程在迁移窗口仍可使用原表，**但两版不能共享同一数据库同时接单**，彼此看不到对方的预占。
+- 单副本 Compose 可沿用先迁移、再替换容器的顺序。切换前暂停新请求，等长录音和实时流结束；确认旧进程退出后再让新版接流量。
+- 多副本或共库 MCP：统一排空并停止全部旧实例，迁移一次后再启动新版，不做新旧混跑的滚动升级。回退也先停新实例，核对旧版残留预占；两套计数不会自动互转。
 
 #### 旧库升级到 Alembic 管理的正确姿势（v0.4.0 事故复盘）
 
@@ -250,6 +258,8 @@ curl -s -H "X-API-Key: $ASR_GATEWAY_API_KEY" \
   -F "language=zh" \
   http://127.0.0.1:8720/v1/asr/transcribe
 ```
+
+HTTP 和 MCP 的文件读取上限取 `settings.max_upload_mb`（默认 100 MiB，非正数回退到该值）。同一进程的在途上传按字节共用这份预算，另留 64 KiB 表单开销；HTTP 非 multipart 请求体限 64 KiB。单次超限返回 `BAD_REQUEST`，并发预算不足返回 `CONCURRENT_LIMIT`，不要立即循环重试。同步 SDK 工作线程未退出前会继续保留占位。预算不是容器 RSS 上限，多进程各自计数；还需预留编码、运行时和临时文件空间。
 
 长音频，multipart 或 JSON URL：
 

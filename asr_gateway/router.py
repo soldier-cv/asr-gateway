@@ -15,13 +15,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, TypeVar
 
-from .config import ConfigManager, ProviderSpec
+from .config import ConfigManager, PoolConfig, ProviderSpec
 from .errors import (
     ErrorCode,
     GatewayError,
@@ -37,6 +38,7 @@ from .quota import QuotaManager, Remaining, quota_exceeded_message, quota_unit_l
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+CandidateSet = tuple[list[tuple[ProviderSpec, Remaining]], list[tuple[ProviderSpec, Remaining]], list[ProviderSpec]]
 
 
 @dataclass
@@ -109,20 +111,23 @@ class Router:
                 ordered.append(pool.pop(chosen_idx))
         return ordered
 
-    def candidates(
-        self, biz: str
-    ) -> tuple[list[tuple[ProviderSpec, Remaining]], list[tuple[ProviderSpec, Remaining]], list[ProviderSpec]]:
+    def candidates(self, biz: str, *, pool: PoolConfig | None = None) -> CandidateSet:
         """返回（有额度且支持能力的候选，额度用尽的账号，能力不匹配的账号）。"""
-        pool = self.config.snapshot()
+        pool = pool if pool is not None else self.config.snapshot()
         capable = [p for p in pool.enabled_providers() if p.supports(biz)]
         all_specs = [p for p in pool.providers if p.supports(biz)]
         eligible: list[tuple[ProviderSpec, Remaining]] = []
         exhausted: list[tuple[ProviderSpec, Remaining]] = []
-        for spec in capable:
-            rem = self.quota.remaining(spec, biz)
+        # 一次读取本轮所需的快照，仅做筛选，最终准入仍由数据库事务决定。
+        balances = self.quota.remaining_many(capable, biz) if capable else []
+        for spec, rem in zip(capable, balances, strict=True):
             (eligible if rem.available else exhausted).append((spec, rem))
         incapable = [p for p in pool.providers if not p.supports(biz)]
         return self._order(eligible), exhausted, incapable or all_specs
+
+    async def candidates_async(self, biz: str, *, pool: PoolConfig | None = None) -> CandidateSet:
+        """只将同步快照查询移出事件循环；取消等待不会留下预占。"""
+        return await asyncio.to_thread(self.candidates, biz, pool=pool)
 
     # ------------------------------------------------------------------ #
     # 执行 + failover
@@ -137,7 +142,7 @@ class Router:
         pool = self.config.snapshot()
         settings = pool.settings
         policy = settings.quota_policy(biz)
-        eligible, exhausted, capable_specs = self.candidates(biz)
+        eligible, exhausted, _ = await self.candidates_async(biz, pool=pool)
 
         if not eligible and not exhausted:
             raise ProviderUnavailable(
@@ -212,8 +217,7 @@ class Router:
                 result = await call(provider)
             except RemoteQuotaExhausted as exc:
                 quota_exhausted = True
-                await self.quota.release(reservation)
-                self._calibrate_exhausted(spec, biz)
+                await asyncio.to_thread(self._calibrate_exhausted, spec, biz)
                 attempts.append(
                     Attempt(
                         spec.name, spec.type, False,
@@ -224,7 +228,6 @@ class Router:
                 logger.warning("账号 %s 业务 %s 额度用尽，切下一家：%s", spec.name, biz, exc.message)
                 continue
             except ProviderError as exc:
-                await self.quota.release(reservation)
                 attempts.append(
                     Attempt(
                         spec.name, spec.type, False, exc.message, str(exc.code),
@@ -239,10 +242,8 @@ class Router:
                     raise exc
                 continue
             except GatewayError:
-                await self.quota.release(reservation)
                 raise
             except Exception as exc:  # noqa: BLE001 - 未知异常也走 failover
-                await self.quota.release(reservation)
                 attempts.append(
                     Attempt(
                         spec.name, spec.type, False, f"{type(exc).__name__}: {exc}", str(ErrorCode.PROVIDER_ERROR),
@@ -265,6 +266,10 @@ class Router:
                 for item in skipped:
                     attempts.append(item)  # 记录「因额度被跳过」的账号，便于审计
                 return RouteOutcome(result=result, provider=spec.name, attempts=attempts)
+            finally:
+                # CancelledError 不属于 Exception。断开、超时取消和异常都归还未结算的预占。
+                if not reservation.committed and not reservation.released:
+                    await self.quota.release(reservation)
 
         # 有额度但全挂了
         detail_lines = [

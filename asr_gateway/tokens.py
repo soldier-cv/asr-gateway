@@ -21,7 +21,6 @@ import hmac
 import json
 import logging
 import os
-import queue
 import secrets
 import threading
 import time
@@ -30,7 +29,7 @@ from typing import Any
 
 from . import quota as quota_mod
 from .apikeys import hash_api_key
-from .db import Store
+from .db import Lease, Store
 from .errors import (
     BadRequest,
     ConcurrentLimit,
@@ -165,6 +164,7 @@ class TokenPermit(Permit):
         *,
         reserved_points: float,
         stream_held: bool,
+        lease: Lease,
     ) -> None:
         self._service = service
         self.token_id = token_id
@@ -172,102 +172,93 @@ class TokenPermit(Permit):
         self.month = month
         self._reserved_points = reserved_points
         self._stream = stream_held
+        self._lease = lease
 
     def commit(self, *, seconds: float = 0.0) -> None:
         if self._reserved_points <= 0 or self.capability is None:
             return
         self._service.commit_usage(
             self.token_id, self.capability, self.month,
-            seconds=seconds, reserved_points=self._reserved_points,
+            seconds=seconds, lease=self._lease,
         )
         self._reserved_points = 0.0
 
     def release(self) -> None:
         if self._reserved_points <= 0:
             return
-        self._service.release_usage(self.token_id, self._reserved_points)
+        self._service.release_usage(self.token_id, month=self.month, lease=self._lease)
         self._reserved_points = 0.0
 
     def release_stream(self) -> None:
         if not self._stream:
             return
-        self._service.release_stream(self.token_id)
+        self._service.release_stream(self.token_id, lease=self._lease)
         self._stream = False
 
 
 class LastUsedWriter:
-    """鉴权成功后异步写 last_used_at。音频转发循环不碰这张表。
-
-    单线程消费队列，sqlite 写入再由 Store 的锁串行化，避免并发 UPDATE 互相踩。
-    """
+    """按令牌合并，持续流量下也按固定间隔落库；flush 等到调用前的批次写完。"""
 
     def __init__(self, store: Store) -> None:
         self.store = store
-        self._q: queue.Queue[Any] = queue.Queue()
+        self._pending: dict[int, int] = {}
         self._thread: threading.Thread | None = None
-        self._start_lock = threading.Lock()
+        self._condition = threading.Condition()
         self._closed = False
+        self._accepted = self._written = 0
+        self._force = False
 
     def touch(self, token_id: int) -> None:
         ts = int(time.time())
-        if self._closed:
-            self.store.touch_tokens([(token_id, ts)])
-            return
-        self._ensure()
-        self._q.put(("touch", int(token_id), ts))
+        with self._condition:
+            if not self._closed:
+                idle = not self._pending
+                self._pending[token_id] = max(ts, self._pending.get(token_id, 0))
+                self._accepted += 1
+                if self._thread is None:
+                    self._thread = threading.Thread(target=self._loop, name="token-last-used", daemon=True)
+                    self._thread.start()
+                elif idle:
+                    self._condition.notify()
+                return
+        self.store.touch_tokens([(token_id, ts)])
 
     def flush(self, timeout: float = 2.0) -> None:
-        if self._thread is None:
-            return
-        done = threading.Event()
-        self._q.put(("flush", done))
-        if not done.wait(timeout):
-            raise TimeoutError("last_used_at 刷新超时")
+        with self._condition:
+            target = self._accepted
+            if self._written < target:
+                self._force = True
+                self._condition.notify_all()
+                if not self._condition.wait_for(lambda: self._written >= target, timeout):
+                    raise TimeoutError("last_used_at 刷新超时")
 
     def close(self) -> None:
-        self._closed = True
-        if self._thread is None:
-            return
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
         self.flush()
-        self._q.put(("stop",))
-        self._thread.join(timeout=2.0)
-        self._thread = None
-
-    def _ensure(self) -> None:
-        with self._start_lock:
-            if self._thread is None:
-                thread = threading.Thread(target=self._loop, name="token-last-used", daemon=True)
-                thread.start()
-                self._thread = thread
+        if self._thread:
+            self._thread.join(timeout=2.0)
 
     def _loop(self) -> None:
-        pending: dict[int, int] = {}
         while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._pending or self._closed)
+                self._condition.wait_for(lambda: self._force or self._closed, timeout=0.2)
+                self._force = False
+                if not self._pending:
+                    if self._closed:
+                        return
+                    continue
+                pending, target = self._pending, self._accepted
+                self._pending = {}
             try:
-                item = self._q.get(timeout=0.2)
-            except queue.Empty:
-                if pending:
-                    self._write(pending)
-                    pending = {}
-                continue
-            kind = item[0]
-            if kind == "touch":
-                pending[int(item[1])] = int(item[2])
-                continue
-            if pending:
-                self._write(pending)
-                pending = {}
-            if kind == "flush":
-                item[1].set()
-                continue
-            if kind == "stop":
-                return
-
-    def _write(self, pending: dict[int, int]) -> None:
-        try:
-            self.store.touch_tokens(list(pending.items()))
-        except Exception:
-            logger.exception("批量更新 last_used_at 失败")
+                self.store.touch_tokens(list(pending.items()))
+            except Exception:
+                logger.exception("批量更新 last_used_at 失败")
+            with self._condition:
+                self._written = target
+                self._condition.notify_all()
 
 
 class TokenService:
@@ -317,12 +308,7 @@ class TokenService:
         """哈希后与库内每一行做 hmac.compare_digest。命中与否都不提前返回。"""
         if not raw:
             return None
-        candidate = hash_api_key(raw)
-        found: dict[str, Any] | None = None
-        for row in self.store.token_auth_rows():
-            if hmac.compare_digest(candidate, row["key_hash"]):
-                found = row
-        return found
+        return self.store.match_token(hash_api_key(raw))
 
     def has_tokens(self) -> bool:
         return self.store.token_count() > 0
@@ -409,7 +395,7 @@ class TokenService:
 
     def authorize(self, raw: str | None, capability: str | None) -> Permit:
         """数据面校验链。capability 为空时只要求令牌存在且启用（例如 GET /usage）。"""
-        if not raw or not self.has_tokens():
+        if not raw:
             self._raise_missing(raw)
         row = self.match(raw)
         if row is None:
@@ -425,71 +411,105 @@ class TokenService:
         raise Unauthorized("API Key 缺失或无效（请求头 X-API-Key）")
 
     def build_permit(self, row: dict[str, Any], capability: str | None) -> TokenPermit:
-        used, _remaining, remaining_text, reset = self._account_snapshot(row)
         if not row["enabled"]:
+            used, _, remaining_text, reset = self._account_snapshot(row)
             raise TokenDisabled(
                 f"令牌已停用。本月已用 {used:g} 点，剩余 {remaining_text}，重置日 {reset}。"
             )
         scopes = list(row["scopes"])
         if capability is not None and capability not in scopes:
+            used, _, remaining_text, reset = self._account_snapshot(row)
             shown = "、".join(scopes) if scopes else "（空）"
             raise ScopeDenied(
                 f"令牌无权调用 {capability} 能力。当前范围：{shown}。"
                 f"本月已用 {used:g} 点，剩余 {remaining_text}，重置日 {reset}。"
             )
         month = quota_mod.current_billing_month()
-        reserved_points = 0.0
+        reserved_points = self._estimate_points(capability) if capability else 0.0
+        lease = Lease()
+        if reserved_points > 0:
+            self._reserve(row, reserved_points, month=month, lease=lease)
         held = False
-        if capability is not None:
-            reserved_points = self._estimate_points(capability)
-            self._reserve(row, reserved_points)
-            try:
-                if capability == "stream":
-                    self._acquire_stream(row)
-                    held = True
-            except Exception:
-                self.release_usage(row["id"], reserved_points)
-                raise
-        self._writer.touch(row["id"])
+        try:
+            if capability == "stream":
+                self._acquire_stream(row, lease)
+                held = True
+            self._writer.touch(row["id"])
+        except Exception:
+            if held:
+                self.release_stream(row["id"], lease=lease)
+            if reserved_points > 0:
+                self.release_usage(row["id"], month=month, lease=lease)
+            raise
         return TokenPermit(
-            self,
-            row["id"],
-            capability,
-            month,
-            reserved_points=reserved_points,
-            stream_held=held,
+            self, row["id"], capability, month,
+            reserved_points=reserved_points, stream_held=held, lease=lease,
         )
 
     def commit_usage(
         self, token_id: int, capability: str, month: str, *,
-        seconds: float = 0.0, reserved_points: float = 1.0,
+        seconds: float = 0.0, lease: Lease,
     ) -> None:
-        """按计价规则把真实用量换算成点数入账。一次调用一条流水，amount 即点数。"""
         points = self._billing().points_for(capability, seconds=seconds)
         self.store.release_and_record_token_usage(
-            key=self._points_key(token_id, month), need=reserved_points,
+            key=self._points_key(token_id, month), lease=lease,
             token_id=token_id, capability=capability, billing_month=month, points=points,
         )
 
-    def release_usage(self, token_id: int, reserved_points: float = 1.0) -> None:
+    def release_usage(
+        self, token_id: int, reserved_points: float = 1.0, *,
+        month: str | None = None, lease: Lease | None = None,
+    ) -> None:
+        # 兼容直接预占调用；真实请求总是按创建时的账期和租约释放，不能误删新月预占。
         self.store.release_reservation(
-            key=self._points_key(token_id, quota_mod.current_billing_month()), need=reserved_points
+            key=self._points_key(token_id, month or quota_mod.current_billing_month()),
+            lease=lease, need=reserved_points,
         )
 
-    def release_stream(self, token_id: int) -> None:
-        self.store.release_reservation(key=self._stream_key(token_id), need=1.0)
+    def release_stream(self, token_id: int, *, lease: Lease) -> None:
+        self.store.release_reservation(key=self._stream_key(token_id), lease=lease)
 
-    def usage_view(self) -> dict[str, Any]:
+    def _present_many(self, rows: list[dict[str, Any]], *, all_tokens: bool = False) -> list[dict[str, Any]]:
+        if not rows:
+            return []
         month = quota_mod.current_billing_month()
         reset = quota_mod.next_reset_date()
-        used_map = self.store.token_usage_by_token(month)
-        tokens: list[dict[str, Any]] = []
+        ids = [row["id"] for row in rows]
+        used = self.store.token_usage_by_token(month, None if all_tokens else ids)
+        keys = None if all_tokens else [
+            key for tid in ids for key in (self._points_key(tid, month), self._stream_key(tid))
+        ]
+        amounts = self.store.reservation_totals(keys)
+        return [
+            self._present_row(
+                row, used.get(row["id"], 0.0), reset,
+                inflight=amounts.get(self._points_key(row["id"], month), 0.0),
+                active=int(amounts.get(self._stream_key(row["id"]), 0.0)),
+            )
+            for row in rows
+        ]
+
+    def usage_page(self, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
+        total = self.store.token_count()
+        if offset >= total or limit <= 0:
+            return [], total
+        rows = self.store.token_page(min(limit, 500), max(0, offset))
+        return self._present_many(rows), total
+
+    def usage_view(self, token_id: int | None = None) -> dict[str, Any]:
+        reset = quota_mod.next_reset_date()
+        if token_id is None:
+            tokens = self._present_many(self.store.token_auth_rows(), all_tokens=True)
+        else:
+            row = self.store.get_token(token_id)
+            tokens = self._present_many([row] if row else [])
         groups: dict[str, dict[str, Any]] = {}
-        for row in self.store.token_auth_rows():
-            item = self._present_row(row, used_map.get(row["id"], 0.0), reset)
-            tokens.append(item)
+        if token_id is not None and tokens:
+            business = tokens[0]["business"]
+            groups[business] = self.store.business_totals(business, quota_mod.current_billing_month())
+        for item in (tokens if token_id is None else []):
             bucket = groups.setdefault(
-                row["business"],
+                item["business"],
                 {"used": 0, "limit": 0, "unlimited": False, "count": 0, "inflight": 0},
             )
             bucket["used"] += item["used"]
@@ -525,12 +545,11 @@ class TokenService:
 
     def present(self, row: dict[str, Any]) -> dict[str, Any]:
         """对外视图。绝不包含 key_hash，也绝不包含明文。"""
-        used = self.store.token_used(row["id"], quota_mod.current_billing_month())
-        return self._present_row(row, used, quota_mod.next_reset_date())
+        return self._present_many([row])[0]
 
-    def _present_row(self, row: dict[str, Any], used_amount: float, reset: str) -> dict[str, Any]:
-        inflight = self._inflight_for(row["id"])
-        active = self._active_streams(row["id"])
+    def _present_row(
+        self, row: dict[str, Any], used_amount: float, reset: str, *, inflight: float, active: int,
+    ) -> dict[str, Any]:
         used = float(used_amount)
         limit = row["monthly_limit"]
         unlimited = limit is None
@@ -579,32 +598,30 @@ class TokenService:
             return billing.points_for(capability, seconds=seconds)
         return 0.0
 
-    def _reserve(self, row: dict[str, Any], need: float) -> None:
+    def _reserve(
+        self, row: dict[str, Any], need: float, *, month: str | None = None, lease: Lease | None = None,
+    ) -> None:
         limit = row["monthly_limit"]
-        month = quota_mod.current_billing_month()
-        used = float(self.store.token_used(row["id"], month))
-        inflight = self._inflight_for(row["id"], month)
-        available = None if limit is None else max(0.0, float(limit) - used - inflight)
-        if not self.store.try_reserve(
-            key=self._points_key(row["id"], month), need=need, available=available
-        ):
-            reset = quota_mod.next_reset_date()
-            remaining = max(0.0, float(limit) - used - inflight) if limit is not None else 0.0
+        month = month or quota_mod.current_billing_month()
+        if self.store.try_reserve(
+            key=self._points_key(row["id"], month), need=need, available=limit,
+            token_month=(row["id"], month), lease=lease,
+        ) is None:
+            used, remaining, _, reset = self._account_snapshot(row)
             raise QuotaExceeded(
                 f"令牌月度额度已用尽：已用 {used:g} 点，上限 {float(limit):g} 点，"
                 f"本次预计需 {need:g} 点，剩余 {remaining:g} 点，"
                 f"重置日 {reset}。此限制在令牌上，不会切换厂商账号。"
             )
 
-    def _acquire_stream(self, row: dict[str, Any]) -> None:
+    def _acquire_stream(self, row: dict[str, Any], lease: Lease) -> None:
         limit = int(row["max_concurrent_stream"])
-        active = self._active_streams(row["id"])
-        if not self.store.try_reserve(
-            key=self._stream_key(row["id"]), need=1.0, available=float(limit - active)
-        ):
-            used, _remaining, remaining_text, reset = self._account_snapshot(row)
+        if self.store.try_reserve(
+            key=self._stream_key(row["id"]), need=1.0, available=limit, lease=lease,
+        ) is None:
+            active = self._active_streams(row["id"])
+            used, _, remaining_text, reset = self._account_snapshot(row)
             raise ConcurrentLimit(
                 f"实时并发已达上限：当前 {active} 路，上限 {limit} 路，剩余并发 0。"
                 f"请结束已有会话后再试。重置日 {reset}。本月已用 {used:g} 点，剩余 {remaining_text}。"
             )
-

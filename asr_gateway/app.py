@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import signal
@@ -37,6 +38,8 @@ from .errors import BadRequest, ErrorCode, Forbidden, GatewayError, NotFound, Un
 from .quota import current_billing_month
 from .tokens import parse_bearer, parse_create, parse_patch
 from .admin_auth import SESSION_COOKIE
+from .permits import permit_scope, commit_permit
+from .uploads import UploadMiddleware, read_upload
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +66,7 @@ def _usage_payload(engine: Engine, *, token_id: int | None = None) -> dict[str, 
     只回自己的令牌行与所属业务，防止任意令牌枚举他人名称/前缀/额度。
     """
     report = engine.service.usage_report()
-    view = engine.tokens.usage_view()
-    if token_id is not None:
-        view["tokens"] = [t for t in view.get("tokens", []) if t.get("id") == token_id]
-        mine = {t.get("business") for t in view["tokens"]}
-        view["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine]
+    view = engine.tokens.usage_view(token_id=token_id)
     report.update(view)
     return report
 
@@ -80,28 +79,32 @@ def _calls_report(engine: Engine, *, days: int, dimension: str, token_id: int | 
     """
     end = date.today()
     start = end - timedelta(days=days - 1)
-    since = int(datetime.combine(start, dtime.min).timestamp())
+    # 用服务器本地每个午夜作为分界，夏令时切换日不一定是 86400 秒。
+    dates = [start + timedelta(days=i) for i in range(days)]
+    day_starts = [int(datetime.combine(day, dtime.min).timestamp()) for day in dates]
     until = int(datetime.combine(end + timedelta(days=1), dtime.min).timestamp())
-    rows = engine.store.token_usage_rows(since=since, until=until, token_id=token_id)
+    rows = engine.store.token_usage_groups(
+        since=day_starts[0], until=until, token_id=token_id, day_starts=day_starts
+    )
 
-    series = {(start + timedelta(days=i)).isoformat(): 0.0 for i in range(days)}
-    series_calls = {(start + timedelta(days=i)).isoformat(): 0 for i in range(days)}
+    labels = [day.isoformat() for day in dates]
+    series = dict.fromkeys(labels, 0.0)
+    series_calls = dict.fromkeys(labels, 0)
     groups: dict[str, dict[str, Any]] = {}
     caps: dict[str, float] = {}
     cap_calls: dict[str, int] = {}
     for row in rows:
-        day = datetime.fromtimestamp(row["created_at"]).date().isoformat()
-        if day in series:
-            series[day] += row["amount"]
-            series_calls[day] += 1
+        day = labels[row["day_index"]]
+        series[day] += row["amount"]
+        series_calls[day] += row["calls"]
         key = row["business"] if dimension == "business" else str(row["token_id"])
         label = row["business"] if dimension == "business" else row["token_name"]
         bucket = groups.setdefault(key, {"key": key, "label": label, "value": 0.0, "calls": 0})
         bucket["value"] += row["amount"]
-        bucket["calls"] += 1
+        bucket["calls"] += row["calls"]
         cap = row["capability"]
         caps[cap] = caps.get(cap, 0.0) + row["amount"]
-        cap_calls[cap] = cap_calls.get(cap, 0) + 1
+        cap_calls[cap] = cap_calls.get(cap, 0) + row["calls"]
 
     def _num(value: float) -> int | float:
         return int(value) if float(value).is_integer() else round(value, 2)
@@ -163,8 +166,6 @@ def create_app(
                 logger.debug("清理过期调用流水失败", exc_info=True)
         # SIGHUP → 立即重载 providers.yaml（也可靠每请求 mtime 检测）
         try:
-            import asyncio
-
             asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, engine.on_sighup)
             logger.info("已注册 SIGHUP 热重载处理器")
         except (NotImplementedError, RuntimeError, ValueError, AttributeError):
@@ -206,6 +207,8 @@ def create_app(
     # ------------------------------------------------------------------ #
     # 中间件：安全响应头 + 请求日志（访问日志，补上原先缺失的请求日志）
     # ------------------------------------------------------------------ #
+    app.add_middleware(UploadMiddleware)
+
     @app.middleware("http")
     async def _security_and_access_log(request: Request, call_next: Any):
         started = time.monotonic()
@@ -289,12 +292,13 @@ def create_app(
             request: Request,
             x_api_key: str | None = Header(default=None, alias=API_KEY_HEADER),
             authorization: str | None = Header(default=None),
-        ) -> _Call:
+        ) -> AsyncIterator[_Call]:
             engine = _engine(request)
             bearer = parse_bearer(authorization)
             raw_key = x_api_key or bearer
-            permit = engine.authorize_call(raw_key, capability)
-            return _Call(engine=engine, permit=permit)
+            # yield 依赖保证请求参数校验失败且未进入路由函数时，也能归还许可。
+            async with permit_scope(lambda: engine.authorize_call(raw_key, capability)) as permit:
+                yield _Call(engine=engine, permit=permit)
 
         return dependency
 
@@ -399,13 +403,9 @@ def create_app(
         engine = _engine(request)
         bearer = parse_bearer(authorization)
         raw_key = x_api_key or bearer
-        permit = engine.authorize_call(raw_key, None)
-        try:
+        async with permit_scope(lambda: engine.authorize_call(raw_key, None)) as permit:
             token_id = getattr(permit, "token_id", None)
-            return _usage_payload(engine, token_id=token_id)
-        finally:
-            permit.release()
-            permit.release_stream()
+            return await asyncio.to_thread(_usage_payload, engine, token_id=token_id)
 
     @app.post("/v1/asr/transcribe")
     async def transcribe(
@@ -416,23 +416,19 @@ def create_app(
         sample_rate: int | None = Form(default=None, description="裸 PCM 必填采样率"),
         call: _Call = Depends(require_capability("short")),
     ) -> dict[str, Any]:
-        try:
-            data = await file.read()
-            if not data:
-                raise BadRequest("上传的音频为空")
-            result = await call.engine.service.transcribe_short(
-                data=data,
-                filename=file.filename,
-                content_type=file.content_type,
-                language=language,
-                declared_format=format,
-                sample_rate=sample_rate,
-            )
-            call.permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
-            return result
-        finally:
-            call.permit.release()
-            call.permit.release_stream()
+        data = await read_upload(file, call.engine.service.settings.max_upload_mb)
+        if not data:
+            raise BadRequest("上传的音频为空")
+        result = await call.engine.service.transcribe_short(
+            data=data,
+            filename=file.filename,
+            content_type=file.content_type,
+            language=language,
+            declared_format=format,
+            sample_rate=sample_rate,
+        )
+        await commit_permit(call.permit, float(result.get("duration_seconds") or 0.0))
+        return result
 
     @app.post("/v1/asr/file")
     async def transcribe_file(
@@ -443,35 +439,31 @@ def create_app(
         format: str | None = Form(default=None),
         call: _Call = Depends(require_capability("file")),
     ) -> dict[str, Any]:
-        try:
-            # 也支持纯 JSON 请求体：{"url": "...", "language": "zh"}
-            content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
-            if content_type == "application/json":
-                try:
-                    body = await request.json()
-                except Exception as exc:  # noqa: BLE001
-                    raise BadRequest("请求体不是合法 JSON") from exc
-                if not isinstance(body, dict):
-                    raise BadRequest("请求体必须是 JSON 对象")
-                url = url or body.get("url")
-                language = language or body.get("language")
-                format = format or body.get("format")
-            data = await file.read() if file is not None else None
-            if not data and not url:
-                raise BadRequest("必须提供音频文件（multipart 字段 file）或音频 URL（url 字段）")
-            result = await call.engine.service.transcribe_file(
-                data=data,
-                url=url,
-                filename=file.filename if file is not None else None,
-                content_type=file.content_type if file is not None else None,
-                language=language,
-                declared_format=format,
-            )
-            call.permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
-            return result
-        finally:
-            call.permit.release()
-            call.permit.release_stream()
+        # 也支持纯 JSON 请求体：{"url": "...", "language": "zh"}
+        content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if content_type == "application/json":
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise BadRequest("请求体不是合法 JSON") from exc
+            if not isinstance(body, dict):
+                raise BadRequest("请求体必须是 JSON 对象")
+            url = url or body.get("url")
+            language = language or body.get("language")
+            format = format or body.get("format")
+        data = await read_upload(file, call.engine.service.settings.max_upload_mb) if file is not None else None
+        if not data and not url:
+            raise BadRequest("必须提供音频文件（multipart 字段 file）或音频 URL（url 字段）")
+        result = await call.engine.service.transcribe_file(
+            data=data,
+            url=url,
+            filename=file.filename if file is not None else None,
+            content_type=file.content_type if file is not None else None,
+            language=language,
+            declared_format=format,
+        )
+        await commit_permit(call.permit, float(result.get("duration_seconds") or 0.0))
+        return result
 
     @app.websocket("/v1/asr/stream")
     async def stream(websocket: WebSocket) -> None:
@@ -487,7 +479,7 @@ def create_app(
         )
         # 缺 key 或库里根本没有这把令牌：立刻拒绝，不等 start 帧（保持既有客户端契约）。
         # 令牌在库但 scope / 额度 / 并发不通过：等 start 帧读完再拒绝，且不把音频转给厂商。
-        if not api_key or not engine.credential_exists(api_key):
+        if not api_key or not await asyncio.to_thread(engine.credential_exists, api_key):
             await websocket.accept()
             await websocket.send_json(
                 {
@@ -651,10 +643,10 @@ def create_app(
         limit: int = 200,
         offset: int = 0,
     ) -> dict[str, Any]:
-        tokens = engine.tokens.usage_view()["tokens"]
-        total = len(tokens)
-        page = tokens[max(0, offset): max(0, offset) + min(max(limit, 1), 500)]
-        return {"tokens": page, "total": total, "limit": limit, "offset": offset}
+        safe_limit = min(max(limit, 1), 500)
+        safe_offset = max(offset, 0)
+        page, total = await asyncio.to_thread(engine.tokens.usage_page, limit=safe_limit, offset=safe_offset)
+        return {"tokens": page, "total": total, "limit": safe_limit, "offset": safe_offset}
 
     @app.post("/admin/api/tokens")
     async def create_token(request: Request, engine: Engine = Depends(require_admin)) -> JSONResponse:
@@ -825,7 +817,7 @@ def create_app(
     @app.get("/admin/api/usage")
     async def admin_usage(engine: Engine = Depends(require_admin)) -> dict[str, Any]:
         """管理面全局用量与账号池额度报表（仅限管理员会话，与数据面 /usage 完全隔离）。"""
-        return _usage_payload(engine)
+        return await asyncio.to_thread(_usage_payload, engine)
 
     @app.get("/admin/api/usage/calls")
     async def admin_usage_calls(
@@ -839,7 +831,7 @@ def create_app(
             raise BadRequest("days 必须在 1..365 之间")
         if dimension not in ("token", "business"):
             raise BadRequest("dimension 只能是 token 或 business")
-        return _calls_report(engine, days=days, dimension=dimension, token_id=token_id)
+        return await asyncio.to_thread(_calls_report, engine, days=days, dimension=dimension, token_id=token_id)
 
     @app.delete("/admin/api/usage")
     async def purge_usage(

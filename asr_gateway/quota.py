@@ -21,7 +21,8 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from .config import ConfigManager, ProviderSpec, QuotaSpec
-from .db import Store
+from .db import Lease, Store
+from .permits import _transaction
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,7 @@ class Reservation:
     key: str = ""
     committed: bool = False
     released: bool = False
+    lease: Lease = field(default_factory=Lease)
 
 
 class QuotaManager:
@@ -114,22 +116,35 @@ class QuotaManager:
         return self.store.reservation_amount(self._reservation_key(provider, biz, month))
 
     def remaining(self, spec: ProviderSpec, biz: str, *, month: str | None = None) -> Remaining:
-        quota = spec.quota_for(biz)
-        if quota is None:  # 没配置额度的业务不允许调用（配置校验阶段已拦截，这里是兜底）
-            return Remaining(
-                provider=spec.name, biz=biz, unit="count", unlimited=False,
-                limit_base=0.0, used_base=0.0, inflight_base=0.0,
-            )
+        return self.remaining_many([spec], biz, month=month)[0]
+
+    def remaining_many(
+        self, specs: list[ProviderSpec], biz: str, *, month: str | None = None,
+    ) -> list[Remaining]:
+        """候选批读只决定路由顺序，最终准入在预占事务里重查。"""
+        if not specs:
+            return []
         month = month or current_billing_month()
-        return Remaining(
-            provider=spec.name,
-            biz=biz,
-            unit=quota.unit,
-            unlimited=quota.unlimited or quota.monthly_base is None,
-            limit_base=quota.monthly_base,
-            used_base=self.usage_base(spec.name, biz, month),
-            inflight_base=self._inflight_for(spec.name, biz, month),
-        )
+        names = [spec.name for spec in specs]
+        local = self.store.usage_totals(month, names, biz)
+        remote = self.store.calibration_totals(month, names, biz)
+        keys = [self._reservation_key(name, biz, month) for name in names]
+        inflight = self.store.reservation_totals(keys)
+        result = []
+        for spec, key in zip(specs, keys):
+            quota = spec.quota_for(biz)
+            if quota is None:
+                result.append(Remaining(spec.name, biz, "count", False, 0.0, 0.0, 0.0))
+                continue
+            pair = (spec.name, biz)
+            result.append(Remaining(
+                provider=spec.name, biz=biz, unit=quota.unit,
+                unlimited=quota.unlimited or quota.monthly_base is None,
+                limit_base=quota.monthly_base,
+                used_base=max(local.get(pair, 0.0), remote.get(pair, 0.0)),
+                inflight_base=inflight.get(key, 0.0),
+            ))
+        return result
 
     # -- 预占 / 记账 --------------------------------------------------------
     async def reserve(self, spec: ProviderSpec, biz: str, *, estimate_base: float) -> Reservation | None:
@@ -138,20 +153,33 @@ class QuotaManager:
         if quota is None:
             return None
         month = current_billing_month()
-        need = self._need_base(quota, estimate_base)
-        rem = self.remaining(spec, biz, month=month)
-        available = None if rem.unlimited else (rem.remaining_base or 0.0)
-        # 剩余不足一个最小计量单位（1 次 / 1 秒）时一律拒绝，绝不按零头预占。
-        if available is not None and available < 1.0:
-            return None
-        need = min(need, available) if available is not None else need
         key = self._reservation_key(spec.name, biz, month)
-        if not self.store.try_reserve(key=key, need=need, available=available):
-            return None
-        return Reservation(
-            provider=spec.name, biz=biz, quota=quota, month=month,
-            reserved_base=need, key=key,
-        )
+        lease = Lease()
+        reservation: Reservation | None = None
+
+        def acquire() -> None:
+            nonlocal reservation
+            need = self.store.try_reserve(
+                key=key, lease=lease, need=self._need_base(quota, estimate_base),
+                available=None if quota.unlimited else quota.monthly_base,
+                provider_month=(spec.name, biz, month),
+                # 实时流时长是估计值，最后不足一个估计窗口时仍可用剩余的整秒额度。
+                allow_partial=biz == "stream",
+            )
+            if need is not None:
+                reservation = Reservation(
+                    provider=spec.name, biz=biz, quota=quota, month=month,
+                    reserved_base=need, key=key, lease=lease,
+                )
+
+        try:
+            await _transaction(acquire)
+        except asyncio.CancelledError:
+            # 线程可能已成功写入，但调用者尚未取得句柄，须在此归还。
+            if reservation is not None:
+                await self.release(reservation)
+            raise
+        return reservation
 
     @staticmethod
     def _need_base(quota: QuotaSpec, estimate_base: float) -> float:
@@ -162,15 +190,16 @@ class QuotaManager:
 
     async def commit(self, reservation: Reservation, *, actual_base: float, duration_seconds: float | None = None,
                      request_id: str | None = None) -> None:
+        if reservation.committed or reservation.released:
+            return
         amount = float(actual_base)
         if reservation.quota.unit == "count":
             amount = max(1.0, amount)  # 按次：成功调用至少记 1 次
-        # 释放预占与登记用量在同一数据库事务里完成；失败时回滚并归还预占，
-        # 既不会漏记已发生的厂商用量，也不会把预占永久卡死。
-        try:
+
+        def settle() -> None:
             self.store.release_and_record_usage(
                 key=reservation.key,
-                need=reservation.reserved_base,
+                lease=reservation.lease,
                 provider=reservation.provider,
                 biz=reservation.biz,
                 billing_month=reservation.month,
@@ -179,22 +208,32 @@ class QuotaManager:
                 duration_seconds=duration_seconds,
                 request_id=request_id,
             )
+            # 事务完成立即标记，不能因异步等待被取消而遗失结算结果。
+            reservation.committed = True
+
+        try:
+            await _transaction(settle)
         except Exception:
             await self.release(reservation)
             raise
-        reservation.committed = True
 
     async def release(self, reservation: Reservation) -> None:
         if reservation.committed or reservation.released:
             return
-        reservation.released = True
-        self.store.release_reservation(key=reservation.key, need=reservation.reserved_base)
+
+        def give_back() -> None:
+            self.store.release_reservation(key=reservation.key, lease=reservation.lease)
+            reservation.released = True
+
+        await _transaction(give_back)
 
     # -- 对外报表 -----------------------------------------------------------
     def report(self, *, now: datetime | None = None) -> dict[str, Any]:
         pool = self.config.snapshot()
         month = current_billing_month(now)
         local_totals = self.store.usage_totals(month)
+        remote = self.store.calibration_totals(month)
+        inflight = self.store.reservation_totals()
         providers: list[dict[str, Any]] = []
         for spec in pool.providers:
             quotas: dict[str, Any] = {}
@@ -204,8 +243,9 @@ class QuotaManager:
                     continue
                 used = max(
                     local_totals.get((spec.name, biz), 0.0),
-                    (self.store.get_calibration(spec.name, biz, month) or {}).get("amount", 0.0),
+                    remote.get((spec.name, biz), 0.0),
                 )
+                held = inflight.get(self._reservation_key(spec.name, biz, month), 0.0)
                 lim = quota.monthly_base
                 unlimited = quota.unlimited or lim is None
                 quotas[biz] = {
@@ -213,8 +253,8 @@ class QuotaManager:
                     "unlimited": unlimited,
                     "limit": None if unlimited else quota.from_base(lim or 0.0),
                     "used": quota.from_base(used),
-                    "remaining": None if unlimited else quota.from_base(max(0.0, (lim or 0.0) - used)),
-                    "inflight": quota.from_base(self._inflight_for(spec.name, biz)),
+                    "remaining": None if unlimited else quota.from_base(max(0.0, (lim or 0.0) - used - held)),
+                    "inflight": quota.from_base(held),
                     "reset_date": next_reset_date(now),
                 }
             providers.append(

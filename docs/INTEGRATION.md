@@ -78,7 +78,9 @@ with wave.open("sample.wav", "wb") as wf:
 
 ## 3. 短音频 `POST /v1/asr/transcribe`
 
-上传不超过 60 秒的音频。表单字段：
+短音频不超过 60 秒。两个音频接口的直传文件默认均限 100 MiB，具体以网关配置为准。HTTP 表单另留 64 KiB，非 multipart 请求体（如 URL JSON）限 64 KiB。单次过大返回 400 `BAD_REQUEST`；进程在途预算已满返回 429 `CONCURRENT_LIMIT`，与令牌月度点数不足不同。
+
+表单字段：
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
@@ -164,7 +166,7 @@ if resp.status_code != 200:
 
 两种提交方式，二选一。
 
-文件上传用 multipart，字段名仍是 `file`。`language` 可选。服务端会等到识别结束再返回，仓库默认最长约 300 秒。客户端超时不要短于这个等待。
+文件上传用 multipart，字段名仍是 `file`。`language` 可选。提交和轮询共享一个识别时限（`file_timeout_seconds`，默认 300 秒），切换账号不会重置。客户端还应为上传、音频探测和网络开销预留时间。
 
 ```bash
 curl -sS \
@@ -399,11 +401,11 @@ HTTP 200。缺令牌或令牌无效时 HTTP 401，`code` 为 `UNAUTHORIZED`。�
 }
 ```
 
-调用方要读的是 `tokens` 里自己那一枚，以及 `reset_date`。`providers` 是账号池的免费额度，和令牌的 `monthly_limit` 是两本账。`config.source` 是服务端配置文件路径，示例里的 `/tmp/...` 只是验证机器上的路径。
+`tokens` 只列调用方令牌，判断本令牌余额看这里和 `reset_date`。`businesses` 是所属业务全部令牌的汇总，不是可共享的余额。`providers` 是另一套厂商额度。`config.source` 是服务端配置路径，示例里的 `/tmp/...` 只是验证机器上的路径。
 
 `reconciled_at` 与 `generated_at` 在这次快照里是同一个 unix 秒。它是生成这份报表的时间，不是「上一次对账成功的时间」。缓存报表时用 `generated_at`。
 
-`capabilities` 按字母序排列，这次是 `file`、`short`、`stream`。小时数保留 4 位小数。上面 `file.used` 的 `0.0003` 就是那 1 秒文件（`1 / 3600` 四舍五入到 4 位）。URL 那次厂商时长为 0，没有再增加小时数，但短音频按次计费，令牌点数仍加了 1，所以 `tokens[].used` 是 3。
+`capabilities` 按字母序排列。以上为历史快照，用于说明字段；厂商小时数保留 4 位小数，`file.used` 的 `0.0003` 约为 1 秒。令牌 `used` 按配置计点，不能把调用次数或厂商小时数直接当作令牌点数。
 
 `usage_policy_by_biz` 只包含服务端按业务单独配置过的策略。这次只有 `short`。没出现的业务沿用 `usage_policy`。
 
@@ -455,7 +457,7 @@ HTTP 200。缺令牌或令牌无效时 HTTP 401，`code` 为 `UNAUTHORIZED`。�
 
 正常结束后服务端关闭连接，关闭码 1000。
 
-`{"type":"cancel"}` 这次实测不再出现带 `finished: true` 的那一帧，但仍然会收到带 `duration_seconds` 的汇总 `final`。结束会话请发 `end`。
+需要汇总结果时发 `{"type":"end"}`。`{"type":"cancel"}` 或断开会立即停止等待，不再发送汇总 `final`，已转发的音频仍按实际时长结算。发送有效音频才会重置空闲时限（默认 20 秒）；只发空帧不能保持连接。
 
 下面的客户端发送 1 秒静音 PCM，并打印每一帧。收到带 `duration_seconds` 的 `final` 就停止。
 
@@ -657,9 +659,9 @@ asyncio.run(main())
 | `SCOPE_DENIED` | HTTP 403。WS 要先发出 `start`，随后收到错误帧，关闭码 1000 | 停止。请管理者把缺少的能力加进 `scopes`。不要换一个路径硬调 |
 | `TOKEN_DISABLED` | HTTP 403。WS 同样在 `start` 之后 | 停止。等管理者把令牌重新启用。不要重试 |
 | `QUOTA_EXCEEDED` | HTTP 429 | 停止。不要立刻重试，也不要自己换厂商。令牌额度用尽时网关不会做账号切换。见下面两种正文 |
-| `CONCURRENT_LIMIT` | 只出现在实时连接上，`start` 之后的错误帧，关闭码 1000。短音频和长音频不占这个槽 | 结束已经打开的那路会话后再连。可以重试这一次新连接。不要并行加开，服务端不排队 |
+| `CONCURRENT_LIMIT` | 实时并发槽已满，或 HTTP 上传在途预算已满（429） | 实时流先结束已有会话；上传减少并发并退避重试。二者不共用实时槽位 |
 | `PROVIDER_UNAVAILABLE` | HTTP 503。实时连接在账号都连不上时也是错误帧，关闭码 1000 | 网关已经把当前能试的账号试完。可以隔开几秒把整单再试有限次。连续失败就上报，不要紧循环 |
-| `PROVIDER_TIMEOUT` | 实时连接上空等 `start` 时，错误帧的 `code` 就是它，关闭码 1000。HTTP 同步接口的顶层码不是它 | 自己没及时发 `start`：马上重连并把 `start` 作为第一帧。厂商超时把整单打失败时，顶层是 `PROVIDER_UNAVAILABLE`，`attempts[].error_code` 里保留 `PROVIDER_TIMEOUT`。整单可以有限次重试 |
+| `PROVIDER_TIMEOUT` | WS 等待 `start` 或音频空闲超时；长音频总等待超时可直接返回 HTTP 504 | 检查首帧和音频发送间隔。单个账号超时可能仅在 `attempts` 内出现，勿无限重试 |
 | `AUDIO_TOO_LONG` | HTTP 400，只有短音频 | 停止对这条音频调用 `/v1/asr/transcribe`。改 `POST /v1/asr/file`。不要原样重试短音频 |
 
 ### `UNAUTHORIZED`
@@ -781,12 +783,12 @@ WebSocket 没带 `api_key`、也没带 `X-API-Key` 时，不需要发 `start` �
   "type": "error",
   "error": {
     "code": "CONCURRENT_LIMIT",
-    "message": "实时并发已达上限：当前 1 路，上限 1 路，剩余并发 0。请结束已有会话后再试。重置日 2026-12-01。本月已用 1 次，剩余 18 次。"
+    "message": "实时并发已达上限：当前 1 路，上限 1 路，剩余并发 0。请结束已有会话后再试。重置日 2026-12-01。本月已用 1 点，剩余 18 点。"
   }
 }
 ```
 
-这次令牌的月度上限是 20。第一路收到 `ready` 时，这一次月度次数已经计入，所以「已用 1 次」。拒绝发生的瞬间，第二路自己的预占也算进了「剩余」，20 - 1 - 1 = 18。第二路返回之后预占会释放，这次拒绝不会再加 `used`。不要用这句话里的剩余去改本地计数。
+错误中的数字仅为示例。实时连接在 `ready` 前预占并发槽位和预计点数，`ready` 本身不扣点；被拒连接的预占会释放。不要用消息里的数字更新本地账本，以 `GET /usage` 为准。
 
 第一路发送 `end` 并关闭之后，同一枚上限为 1 的令牌再次 `start`，实测又能收到 `ready`。
 
@@ -935,7 +937,7 @@ asyncio.run(main())
 }
 ```
 
-验证里没有看到 HTTP 响应顶层 `code` 为 `PROVIDER_TIMEOUT`。程序不要等一个 504 才认为发生了超时。
+不要仅凭 HTTP 504 判断是否超时。长音频耗尽整单等待时限时可直接返回 504 `PROVIDER_TIMEOUT`，这与单个账号超时后仍能切换账号不同。
 
 ### `AUDIO_TOO_LONG`
 
@@ -995,24 +997,20 @@ if resp.status_code != 400:
 
 ## 8. 限速与计量
 
-月度按自然月。`billing_month` 形如 `2026-11`。`reset_date` 是下一次重置日，这次实测为 `2026-12-01`，也就是下月 1 日。令牌次数和账号池额度都看这个重置日。
+月度按自然月。例：`billing_month` 为 `2026-11` 时，下一重置日 `reset_date` 为 `2026-12-01`。
 
-令牌的 `monthly_limit` 是本月**点数**额度，不是调用次数：短音频每次成功 1 点，实时流与长音频按真实时长每分钟 1 点（不足一分钟按比例）。空值表示不限，这时 `unlimited` 为 true，`remaining` 为 `null`。发放时不传 `monthly_limit` 就是这种。不传 `max_concurrent_stream` 时实测为 1。
+`monthly_limit` 是每枚令牌的月度**点数**额度，不是调用次数。空值表示不限，此时 `unlimited` 为 true，`remaining` 为 `null`。下表按默认计价说明，实际费率以网关配置为准。
 
-计入次数的时机：
-
-| 调用 | 是否增加 `used` |
+| 调用 | 令牌用量 `used` |
 | --- | --- |
-| 短音频、长音频返回 200 | 增加 1 |
-| 实时连接已经发出 `ready` | 增加 1，不必等到 `end` |
-| `GET /usage` | 不增加 |
-| 401、403、429、400 以及厂商失败 | 不增加。进行中的预占会释放 |
+| 短音频识别成功 | 每次 1 点 |
+| 长音频识别成功 | 按时长计费，每分钟 1 点，不足一分钟按比例 |
+| 实时连接 | 收到 `ready` 不代表已扣点。结束时按已发送音频计时，每分钟 1 点；主动取消和断开不免除已发送部分的费用 |
+| `GET /usage`、准入拒绝、识别失败 | 不增加，未结算的预占会释放 |
 
-预占能在调用还没结束时看到。一次短音频进行中去读用量，令牌 `inflight` 为 1，账号池 `quotas.short.inflight` 为 `1.0`，这时 `used` 还没有加上这一次。调用结束后 `inflight` 回到 0，成功则 `used` 加 1。
+进行中的请求占用预计点数 `inflight`，已从有限额度的 `remaining` 扣除，不要再减一次。厂商侧 `quotas.*.inflight` 按各自的单位另算。
 
-实时会话收到 `ready`、尚未 `end` 时，令牌 `active_streams` 为 1，令牌 `inflight` 已经回到 0（次数在 `ready` 时已经提交）。同时账号池 `quotas.stream.inflight` 这次读到 `0.0003` 小时，也就是接通时先占的 1 秒。会话结束后按实际音频秒数结算。
-
-`max_concurrent_stream` 是同时能处于 `ready` 之后的路数。超出直接 `CONCURRENT_LIMIT`，不排队。第一路 `end` 并关闭后，槽会空出来，下一次 `start` 可以再拿到 `ready`。
+`max_concurrent_stream` 单独限制实时并发，连接厂商前即预占槽位，超限直接返回 `CONCURRENT_LIMIT`，不排队。会话关闭后释放该槽；进程异常退出时等待租约过期。
 
 `last_used_at` 是最近一次鉴权成功的 unix 秒。创建时为 `null`。请求刚返回的那一刻再读，仍可能是 `null`，因为写入在后台批量进行，不在音频转发循环里。实测短音频返回后立刻读是 `null`，0.6 秒后再读变成整数。不要用「刚返回时还是 null」判断这枚令牌从未用过。
 

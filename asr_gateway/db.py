@@ -1,6 +1,6 @@
 """持久层：SQLAlchemy 封装（sqlite 默认，DATABASE_URL 可切 PostgreSQL/MySQL）。
 
-对外 ``Store`` 的方法签名与旧版完全一致，业务层无需感知底层从 sqlite3 换成了 ORM。
+用量、令牌和请求租约集中在 Store，业务层无需感知数据库方言。
 另外新增「配置入数据库」所需的 CRUD：settings / providers / config_version。
 
 为什么用 ORM：把存储细节收敛到一层，切换数据库只需改 DATABASE_URL 与驱动，
@@ -11,14 +11,18 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import logging
 import threading
+import uuid
+import weakref
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from sqlalchemy import delete, func, inspect, select, text, update
+from sqlalchemy import String, bindparam, case, cast, delete, func, inspect, select, text, update
 from sqlalchemy.orm import Session
 
 from . import secret_box
@@ -27,6 +31,7 @@ from .orm import (
     ProviderConfig,
     RemoteCalibration,
     Reservation,
+    ReservationLease,
     Setting,
     Token,
     TokenUsage,
@@ -35,6 +40,17 @@ from .orm import (
     database_url_from_env,
     normalize_database_url,
 )
+
+
+logger = logging.getLogger(__name__)
+LEASE_SECONDS = 120
+
+
+class Lease:
+    """由请求句柄持有，异常丢弃时不再续租。"""
+
+    def __init__(self) -> None:
+        self.id = uuid.uuid4().hex
 
 
 class ConfigVersionConflict(Exception):
@@ -70,6 +86,10 @@ class Store:
         self.url: str = database_url_from_env(raw)
         self._engine, self._session_factory = create_db_engine(self.url)
         self._lock = threading.RLock()
+        self._stopping = threading.Event()
+        self._heartbeat: threading.Thread | None = None
+        self._active: weakref.WeakValueDictionary[str, Lease] = weakref.WeakValueDictionary()
+        self._next_sweep = 0
         self.is_sqlite = self.url.startswith("sqlite:")
         if self.is_sqlite and ":memory:" not in self.url and "mode=memory" not in self.url:
             # 让 Path.parent 存在（sqlite 文件需要目录）
@@ -145,59 +165,169 @@ class Store:
             ).scalar_one()
         return float(total or 0.0)
 
-    def usage_totals(self, billing_month: str) -> dict[tuple[str, str], float]:
+    def usage_totals(
+        self, billing_month: str, providers: list[str] | None = None, biz: str | None = None,
+    ) -> dict[tuple[str, str], float]:
+        stmt = select(UsageRecord.provider, UsageRecord.biz, func.sum(UsageRecord.amount)).where(
+            UsageRecord.billing_month == billing_month,
+        ).group_by(UsageRecord.provider, UsageRecord.biz)
+        if providers is not None:
+            stmt = stmt.where(UsageRecord.provider.in_(providers), UsageRecord.biz == biz)
         with self._session() as s:
-            rows = s.execute(
-                select(UsageRecord.provider, UsageRecord.biz, func.coalesce(func.sum(UsageRecord.amount), 0.0))
-                .where(UsageRecord.billing_month == billing_month)
-                .group_by(UsageRecord.provider, UsageRecord.biz)
-            ).all()
-        return {(r[0], r[1]): float(r[2] or 0.0) for r in rows}
+            return {(name, cap): float(total) for name, cap, total in s.execute(stmt)}
+
+    def calibration_totals(
+        self, month: str, providers: list[str] | None = None, biz: str | None = None,
+    ) -> dict[tuple[str, str], float]:
+        stmt = select(RemoteCalibration.provider, RemoteCalibration.biz, RemoteCalibration.amount).where(
+            RemoteCalibration.billing_month == month,
+        )
+        if providers is not None:
+            stmt = stmt.where(RemoteCalibration.provider.in_(providers), RemoteCalibration.biz == biz)
+        with self._session() as s:
+            return {(name, cap): float(amount) for name, cap, amount in s.execute(stmt)}
 
     # -- 共享预占（跨进程）--------------------------------------------------
+    @contextmanager
+    def _budget_session(self, key: str) -> Iterator[Session]:
+        """从读取已用/在途到写入租约或流水都持同一把数据库锁，包括首次建桶。"""
+        with self._lock, self._session() as s:
+            dialect = self._engine.dialect.name
+            if dialect == "sqlite":
+                s.execute(text("BEGIN IMMEDIATE"))
+            elif dialect == "postgresql":
+                s.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key})
+            elif dialect in ("mysql", "mariadb"):
+                from sqlalchemy.dialects.mysql import insert
+                stmt = insert(Reservation).values(key=key, amount=0.0, updated_at=int(time.time()))
+                s.execute(stmt.on_duplicate_key_update(updated_at=stmt.inserted.updated_at))
+            else:
+                raise RuntimeError(f"不支持原子预占的数据库：{dialect}")
+            yield s
+
+    def _track(self, lease: Lease) -> None:
+        # 每个 Store 仅在有活跃请求时维持一条心跳。弱引用不延长异常退出请求的寿命。
+        with self._lock:
+            self._active[lease.id] = lease
+            if self._heartbeat is None:
+                self._heartbeat = threading.Thread(target=self._heartbeat_loop, name="asr-leases", daemon=True)
+                self._heartbeat.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stopping.wait(LEASE_SECONDS / 4):
+            with self._lock:
+                if not self._active:
+                    self._heartbeat = None
+                    return
+                try:
+                    self._renew_leases()
+                except Exception:
+                    logger.exception("预占租约续期失败")
+
+    def _renew_leases(self) -> None:
+        now = int(time.time())
+        ids = list(self._active)
+        with self._session() as s:
+            for offset in range(0, len(ids), 500):
+                s.execute(update(ReservationLease).where(
+                    ReservationLease.lease_id.in_(ids[offset:offset + 500]),
+                    ReservationLease.expires_at > now,
+                ).values(expires_at=now + LEASE_SECONDS))
+
+    @staticmethod
+    def _inflight(s: Session, key: str, now: int) -> float:
+        return float(s.scalar(select(func.sum(ReservationLease.amount)).where(
+            ReservationLease.key == key, ReservationLease.expires_at > now,
+        )) or 0.0)
+
     def reservation_amount(self, key: str) -> float:
         with self._session() as s:
-            row = s.get(Reservation, key)
-            return float(row.amount) if row else 0.0
+            return self._inflight(s, key, int(time.time()))
 
-    def try_reserve(self, *, key: str, need: float, available: float | None) -> bool:
-        """原子预占。available 是已扣除已用量的剩余额度；None 表示不限。
+    def reservation_totals(self, keys: list[str] | None = None) -> dict[str, float]:
+        stmt = select(ReservationLease.key, func.sum(ReservationLease.amount)).where(
+            ReservationLease.expires_at > int(time.time())
+        ).group_by(ReservationLease.key)
+        with self._session() as s:
+            if keys is None:
+                return dict(s.execute(stmt).all())
+            totals = {}
+            for offset in range(0, len(keys), 500):
+                totals.update(s.execute(stmt.where(ReservationLease.key.in_(keys[offset:offset + 500]))).all())
+            return totals
 
-        数据库级原子写入 + 进程锁，SQLite/PostgreSQL 下多实例共享同一份护栏。
-        """
-        need = float(need)
-        with self._lock, self._session() as s:
-            row = s.get(Reservation, key)
-            current = float(row.amount) if row else 0.0
-            if available is not None and current + need > float(available) + 1e-9:
-                return False
+    def try_reserve(
+        self, *, key: str, need: float, available: float | None, lease: Lease | None = None,
+        token_month: tuple[int, str] | None = None, provider_month: tuple[str, str, str] | None = None,
+        allow_partial: bool = False,
+    ) -> float | None:
+        """available 传完整上限；在同一事务内减一次已用和一次在途，不依赖路由快照。"""
+        with self._budget_session(key) as s:
             now = int(time.time())
-            if row is None:
-                s.add(Reservation(key=key, amount=need, updated_at=now))
+            if now >= self._next_sweep:
+                s.execute(delete(ReservationLease).where(ReservationLease.expires_at <= now))
+                self._next_sweep = now + LEASE_SECONDS
+            if available is not None:
+                used = 0.0
+                if token_month:
+                    token_id, month = token_month
+                    used = float(s.scalar(select(func.sum(TokenUsage.amount)).where(
+                        TokenUsage.token_id == token_id, TokenUsage.billing_month == month,
+                    )) or 0.0)
+                elif provider_month:
+                    provider, biz, month = provider_month
+                    local = s.scalar(select(func.sum(UsageRecord.amount)).where(
+                        UsageRecord.provider == provider, UsageRecord.biz == biz,
+                        UsageRecord.billing_month == month,
+                    ))
+                    calibration = s.get(RemoteCalibration, provider_month)
+                    used = max(float(local or 0.0), float(calibration.amount) if calibration else 0.0)
+                left = available - used - self._inflight(s, key, now)
+                if allow_partial and left >= 1.0:
+                    need = min(need, left)
+                if need > left + 1e-9:
+                    return None
+            # 无请求句柄的旧式直接调用保留按量增减，仅操作独立的 direct 桶。
+            direct = None if lease else s.get(ReservationLease, (key, "direct"))
+            if direct is None:
+                s.add(ReservationLease(
+                    key=key, lease_id=lease.id if lease else "direct", amount=need,
+                    expires_at=now + LEASE_SECONDS,
+                ))
             else:
-                row.amount = current + need
-                row.updated_at = now
-            return True
+                direct.amount = need + (direct.amount if direct.expires_at > now else 0.0)
+                direct.expires_at = now + LEASE_SECONDS
+        if lease:
+            self._track(lease)
+        return need
 
-    def release_reservation(self, *, key: str, need: float) -> None:
-        with self._lock, self._session() as s:
-            row = s.get(Reservation, key)
-            if row is not None:
-                row.amount = max(0.0, float(row.amount) - float(need))
-                row.updated_at = int(time.time())
+    @staticmethod
+    def _release(s: Session, key: str, lease: Lease | None) -> bool:
+        result = s.execute(delete(ReservationLease).where(
+            ReservationLease.key == key,
+            ReservationLease.lease_id == (lease.id if lease else "direct"),
+        ))
+        return bool(result.rowcount)
+
+    def release_reservation(
+        self, *, key: str, lease: Lease | None = None, need: float | None = None,
+    ) -> None:
+        with self._budget_session(key) as s:
+            if lease is None and need is not None:
+                direct = s.get(ReservationLease, (key, "direct"))
+                if direct is not None and direct.amount > need:
+                    direct.amount -= need
+                    return
+            self._release(s, key, lease)
 
     def release_and_record_usage(
-        self, *, key: str, need: float, provider: str, biz: str, billing_month: str,
+        self, *, key: str, lease: Lease, provider: str, biz: str, billing_month: str,
         unit: str, amount: float, duration_seconds: float | None = None,
         request_id: str | None = None,
     ) -> None:
-        """释放预占并登记用量：同一事务，避免 DB 失败导致漏记或预占泄漏。"""
-        with self._lock, self._session() as s:
-            row = s.get(Reservation, key)
-            if row is not None:
-                row.amount = max(0.0, float(row.amount) - float(need))
-                row.updated_at = int(time.time())
-            if amount > 0:
+        """只有首次收回本次租约的事务可以记账；失败整体回滚。"""
+        with self._budget_session(key) as s:
+            if self._release(s, key, lease) and amount > 0:
                 s.add(UsageRecord(
                     provider=provider, biz=biz, billing_month=billing_month, unit=unit,
                     amount=float(amount), duration_seconds=duration_seconds,
@@ -205,15 +335,11 @@ class Store:
                 ))
 
     def release_and_record_token_usage(
-        self, *, key: str, need: float, token_id: int, capability: str,
+        self, *, key: str, lease: Lease, token_id: int, capability: str,
         billing_month: str, points: float,
     ) -> None:
-        with self._lock, self._session() as s:
-            row = s.get(Reservation, key)
-            if row is not None:
-                row.amount = max(0.0, float(row.amount) - float(need))
-                row.updated_at = int(time.time())
-            if points > 0:
+        with self._budget_session(key) as s:
+            if self._release(s, key, lease) and points > 0:
                 s.add(TokenUsage(
                     token_id=int(token_id), capability=capability,
                     billing_month=billing_month, amount=float(points), created_at=int(time.time()),
@@ -352,8 +478,24 @@ class Store:
             rows = s.execute(stmt).scalars().all()
         return [self._token_row(r) for r in rows]
 
+    def match_token(self, digest: str) -> dict[str, Any] | None:
+        """保持逐个常量时间比较，分块读取摘要，仅为最终仍匹配的行解码 scopes。"""
+        with self._session() as s:
+            matched = None
+            stmt = select(Token.id, Token.key_hash).execution_options(yield_per=256)
+            for token_id, stored in s.execute(stmt):
+                if hmac.compare_digest(digest, stored):
+                    matched = token_id
+            if matched is None:
+                return None
+            row = s.scalar(select(Token).where(Token.id == matched, Token.key_hash == digest))
+            return self._token_row(row) if row is not None else None
+
     def token_auth_rows(self) -> list[dict[str, Any]]:
         return self._token_rows(select(Token).order_by(Token.id))
+
+    def token_page(self, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self._token_rows(select(Token).order_by(Token.id).limit(limit).offset(offset))
 
     def get_token(self, token_id: int) -> dict[str, Any] | None:
         with self._session() as s:
@@ -424,10 +566,14 @@ class Store:
         if not items:
             return
         with self._lock, self._session() as s:
-            for token_id, ts in items:
-                row = s.get(Token, int(token_id))
-                if row is not None:
-                    row.last_used_at = int(ts)
+            # 同一批走一次 executemany，多实例延迟写入也不能把时间拨回。
+            table = Token.__table__
+            ts = bindparam("stamp")
+            stmt = table.update().where(
+                table.c.id == bindparam("tid"),
+                (table.c.last_used_at.is_(None)) | (table.c.last_used_at < ts),
+            ).values(last_used_at=ts)
+            s.connection().execute(stmt, [{"tid": int(tid), "stamp": int(t)} for tid, t in items])
 
     def add_token_usage(self, token_id: int, capability: str, billing_month: str, amount: float = 1.0) -> None:
         row = TokenUsage(
@@ -450,54 +596,57 @@ class Store:
             ).scalar_one()
         return float(total or 0.0)
 
-    def token_usage_by_token(self, billing_month: str) -> dict[int, float]:
+    def token_usage_by_token(self, billing_month: str, ids: list[int] | None = None) -> dict[int, float]:
+        stmt = select(TokenUsage.token_id, func.sum(TokenUsage.amount)).where(
+            TokenUsage.billing_month == billing_month,
+        ).group_by(TokenUsage.token_id)
+        if ids is not None:
+            stmt = stmt.where(TokenUsage.token_id.in_(ids))
         with self._session() as s:
-            rows = s.execute(
-                select(TokenUsage.token_id, func.coalesce(func.sum(TokenUsage.amount), 0.0))
-                .where(TokenUsage.billing_month == billing_month)
-                .group_by(TokenUsage.token_id)
-            ).all()
-        return {int(r[0]): float(r[1] or 0.0) for r in rows}
+            return {int(tid): float(amount) for tid, amount in s.execute(stmt)}
 
-    def token_usage_rows(
-        self, *, since: int, until: int | None = None, token_id: int | None = None
+    def business_totals(self, business: str, month: str) -> dict[str, Any]:
+        """数据面仅取所属业务的合计；流水和预占分开加总，不做多对多连接。"""
+        member = Token.business == business
+        points_key = "token:" + cast(Token.id, String) + ":points:" + month
+        with self._session() as s:
+            count, limited, limit = s.execute(select(
+                func.count(Token.id), func.count(Token.monthly_limit), func.sum(Token.monthly_limit)
+            ).where(member)).one()
+            used = s.scalar(select(func.sum(TokenUsage.amount)).join(
+                Token, Token.id == TokenUsage.token_id
+            ).where(member, TokenUsage.billing_month == month))
+            held = s.scalar(select(func.sum(ReservationLease.amount)).join(
+                Token, ReservationLease.key == points_key
+            ).where(member, ReservationLease.expires_at > int(time.time())))
+        return {
+            "used": float(used or 0), "inflight": float(held or 0), "count": count,
+            "unlimited": limited < count, "limit": int(limit or 0),
+        }
+
+    def token_usage_groups(
+        self, *, since: int, until: int, token_id: int | None, day_starts: list[int],
     ) -> list[dict[str, Any]]:
-        """按时间区间取令牌调用流水（带令牌名/业务），供管理面多维度报表使用。
-
-        不跨表写库、不缓存：报表要的是与 token_usage 流水一致的实时口径。
-        until 为开区间上界，避免跨天边界重复计数。
-        """
-        from .orm import Token
-
-        stmt = (
-            select(
-                TokenUsage.token_id,
-                TokenUsage.capability,
-                TokenUsage.created_at,
-                TokenUsage.amount,
-                Token.name.label("token_name"),
-                Token.business.label("business"),
-            )
-            .join(Token, Token.id == TokenUsage.token_id)
-            .where(TokenUsage.created_at >= int(since))
-        )
-        if until is not None:
-            stmt = stmt.where(TokenUsage.created_at < int(until))
+        """先按本地日、令牌、能力汇总再返回。按应用时区午夜切日，不依赖数据库时区。"""
+        ts = TokenUsage.created_at
+        # 跨夏令时才需要校正日界，避免 365 天查询逐行匹配 365 个 CASE 条件。
+        boundaries = [*day_starts, until]
+        if all(b - a == 86400 for a, b in zip(boundaries, boundaries[1:])):
+            day = ((ts - since) // 86400).label("day_index")
+        else:
+            day = case(*[(ts < end, i) for i, end in enumerate(boundaries[1:])]).label("day_index")
+        grouped = select(
+            TokenUsage.token_id, TokenUsage.capability, day,
+            func.sum(TokenUsage.amount).label("amount"), func.count().label("calls"),
+        ).where(ts >= since, ts < until)
         if token_id is not None:
-            stmt = stmt.where(TokenUsage.token_id == int(token_id))
+            grouped = grouped.where(TokenUsage.token_id == token_id)
+        totals = grouped.group_by(TokenUsage.token_id, TokenUsage.capability, day).subquery()
+        stmt = select(totals, Token.name.label("token_name"), Token.business).join(
+            Token, Token.id == totals.c.token_id
+        )
         with self._session() as s:
-            rows = s.execute(stmt.order_by(TokenUsage.created_at)).all()
-        return [
-            {
-                "token_id": int(r[0]),
-                "capability": r[1],
-                "created_at": int(r[2]),
-                "amount": float(r[3] or 0.0),
-                "token_name": r[4],
-                "business": r[5],
-            }
-            for r in rows
-        ]
+            return [dict(row) for row in s.execute(stmt).mappings()]
 
     # -- 配置（入数据库）---------------------------------------------------
     def load_config(self) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
@@ -897,6 +1046,10 @@ class Store:
                 conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def dispose(self) -> None:
+        self._stopping.set()
+        thread = self._heartbeat
+        if thread:
+            thread.join(timeout=2.0)
         self._engine.dispose()
 
     @staticmethod

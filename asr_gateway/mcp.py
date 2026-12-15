@@ -17,13 +17,16 @@ scope 与点数额度，并把真实用量计入 token_usage，和 HTTP 数据�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
 from typing import Any
 
 from .engine import get_engine
-from .errors import GatewayError, Unauthorized
+from .permits import permit_scope, commit_permit
+from .errors import BadRequest, GatewayError, Unauthorized
+from .uploads import audio_worker, local_slot, read_local
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +66,6 @@ def _authorize(engine: Any, capability: str | None) -> Any:
     return engine.authorize_call(raw, capability)
 
 
-def _release(permit: Any | None) -> None:
-    if permit is None:
-        return
-    permit.release()
-    permit.release_stream()
-
-
 @mcp.tool()
 async def asr_transcribe(path: str, language: str | None = None) -> dict[str, Any]:
     """识别本地短音频文件（≤60 秒），返回文本与所用账号。
@@ -81,20 +77,20 @@ async def asr_transcribe(path: str, language: str | None = None) -> dict[str, An
     file_path = Path(path).expanduser()
     if not file_path.is_file():
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"文件不存在：{file_path}"}}
-    data = file_path.read_bytes()
     engine = get_engine()
-    permit = None
     try:
-        permit = _authorize(engine, "short")
-        result = await engine.service.transcribe_short(
-            data=data, filename=file_path.name, language=language
-        )
-        permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
-        return {"ok": True, **result}
+        async with permit_scope(lambda: _authorize(engine, "short")) as permit:
+            with local_slot(file_path, engine.service.settings.max_upload_mb) as size:
+                data = await audio_worker(read_local, file_path, size)
+                if not data:
+                    raise BadRequest("上传的音频为空")
+                result = await engine.service.transcribe_short(
+                    data=data, filename=file_path.name, language=language
+                )
+                await commit_permit(permit, float(result.get("duration_seconds") or 0.0))
+            return {"ok": True, **result}
     except GatewayError as exc:
         return _error_payload(exc)
-    finally:
-        _release(permit)
 
 
 @mcp.tool()
@@ -114,44 +110,40 @@ async def asr_transcribe_file(
         file_path = Path(path).expanduser()
         if not file_path.is_file():
             return {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"文件不存在：{file_path}"}}
-        data = file_path.read_bytes()
         filename = file_path.name
-    if not data and not url:
+    if not path and not url:
         return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "必须提供 path 或 url"}}
     engine = get_engine()
-    permit = None
     try:
-        permit = _authorize(engine, "file")
-        result = await engine.service.transcribe_file(data=data, url=url, filename=filename, language=language)
-        permit.commit(seconds=float(result.get("duration_seconds") or 0.0))
-        return {"ok": True, **result}
+        async with permit_scope(lambda: _authorize(engine, "file")) as permit:
+            with local_slot(file_path if path else None, engine.service.settings.max_upload_mb) as size:
+                if path:
+                    data = await audio_worker(read_local, file_path, size)
+                result = await engine.service.transcribe_file(data=data, url=url, filename=filename, language=language)
+                await commit_permit(permit, float(result.get("duration_seconds") or 0.0))
+            return {"ok": True, **result}
     except GatewayError as exc:
         return _error_payload(exc)
-    finally:
-        _release(permit)
 
 
 @mcp.tool()
 async def asr_get_usage() -> dict[str, Any]:
     """查看账号池里每个账号每个业务的免费额度已用/剩余/重置日期（仅含当前令牌自身明细）。"""
     engine = get_engine()
-    permit = None
     try:
         # 只读能力：走独立数据面令牌鉴权（不与管理面会话互通），不扣点、不计流水。
-        permit = _authorize(engine, None)
-        report = engine.service.usage_report()
-        token_id = getattr(permit, "token_id", None)
-        if token_id is not None:
-            view = engine.tokens.usage_view()
-            mine_tokens = [t for t in view.get("tokens", []) if t.get("id") == token_id]
-            mine_biz = {t.get("business") for t in mine_tokens}
-            report["tokens"] = mine_tokens
-            report["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine_biz]
-        return {"ok": True, **report}
+        async with permit_scope(lambda: _authorize(engine, None)) as permit:
+            report = await asyncio.to_thread(engine.service.usage_report)
+            token_id = getattr(permit, "token_id", None)
+            if token_id is not None:
+                view = await asyncio.to_thread(engine.tokens.usage_view, token_id=token_id)
+                mine_tokens = [t for t in view.get("tokens", []) if t.get("id") == token_id]
+                mine_biz = {t.get("business") for t in mine_tokens}
+                report["tokens"] = mine_tokens
+                report["businesses"] = [b for b in view.get("businesses", []) if b.get("business") in mine_biz]
+            return {"ok": True, **report}
     except GatewayError as exc:
         return _error_payload(exc)
-    finally:
-        _release(permit)
 
 
 def main() -> None:

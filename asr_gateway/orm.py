@@ -53,7 +53,7 @@ class UsageRecord(Base):
 
 
 class Reservation(Base):
-    """跨进程共享的预占计数（令牌点数 / 厂商额度 / 实时并发 / 登录失败）。
+    """登录失败计数和旧版聚合预占；新版本预算只读写独立租约。
 
     key 采用命名空间前缀区分用途，数据库级原子写入保证多实例下护栏不失效。
     """
@@ -63,6 +63,22 @@ class Reservation(Base):
     key = Column(String(160), primary_key=True)
     amount = Column(Float, nullable=False, default=0.0)
     updated_at = Column(BigInteger, nullable=False)
+
+
+class ReservationLease(Base):
+    """一个请求对一个额度桶的独立预占。仅有效期内的租约参与准入。"""
+
+    __tablename__ = "reservation_leases"
+
+    key = Column(String(160), primary_key=True)
+    lease_id = Column(String(32), primary_key=True)
+    amount = Column(Float, nullable=False)
+    expires_at = Column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("idx_lease_expiry", "expires_at"),
+        Index("idx_lease_owner", "lease_id"),
+    )
 
 
 class RemoteCalibration(Base):
@@ -105,7 +121,10 @@ class TokenUsage(Base):
     amount = Column(Float, nullable=False)
     created_at = Column(BigInteger, nullable=False)
 
-    __table_args__ = (Index("idx_token_usage_token_month", "token_id", "billing_month"),)
+    __table_args__ = (
+        Index("idx_token_usage_token_month", "token_id", "billing_month"),
+        Index("idx_token_usage_created", "created_at"),
+    )
 
 
 class ProviderConfig(Base):
@@ -171,7 +190,7 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    created_at = Column(BigInteger, nullable=False, index=True)
+    created_at = Column(BigInteger, nullable=False)
     actor = Column(String(64), nullable=False)       # admin 用户名 / token 前缀 / system
     action = Column(String(64), nullable=False)      # login / token.create / config.save ...
     outcome = Column(String(16), nullable=False)     # ok | denied | error
@@ -244,6 +263,7 @@ __all__ = [
     "AdminSession",
     "AuditLog",
     "Reservation",
+    "ReservationLease",
     "normalize_database_url",
     "create_db_engine",
     "database_url_from_env",

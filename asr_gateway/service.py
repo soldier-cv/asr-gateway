@@ -32,6 +32,8 @@ from .errors import (
 from .providers.base import AudioInput, StreamConfig, StreamEventType
 from .quota import QuotaManager
 from .router import Router
+from .uploads import byte_limit
+from .permits import permit_scope, commit_permit
 
 logger = logging.getLogger(__name__)
 
@@ -122,11 +124,18 @@ class ASRService:
             content_type=content_type,
             filename=filename,
         )
-        outcome = await self.router.execute(
-            "file",
-            lambda provider: provider.transcribe_file(audio, timeout=settings.file_timeout_seconds),
-            estimate_base=(info.seconds if info else 0.0),
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + settings.file_timeout_seconds
+        try:
+            # 换账号也不能重置长录音的总超时。
+            async with asyncio.timeout_at(deadline):
+                outcome = await self.router.execute(
+                    "file",
+                    lambda provider: provider.transcribe_file(audio, timeout=deadline - loop.time()),
+                    estimate_base=(info.seconds if info else 0.0),
+                )
+        except TimeoutError as exc:
+            raise ProviderTimeout("长音频识别总等待超时") from exc
         payload = outcome.result.as_dict()
         payload["attempts"] = [a.as_dict() for a in outcome.attempts]
         if info:
@@ -150,21 +159,12 @@ class ASRService:
             await self._safe_close(websocket)
             return
 
-        permit = None
-        if authorize is not None:
-            try:
-                permit = authorize()
-            except GatewayError as exc:
-                await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
-                await self._safe_close(websocket)
-                return
-
         try:
-            await self._stream_session(websocket, settings, handshake, permit)
-        finally:
-            if permit is not None:
-                permit.release()
-                permit.release_stream()
+            async with permit_scope(authorize) as permit:
+                await self._stream_session(websocket, settings, handshake, permit)
+        except GatewayError as exc:
+            await self._safe_send(websocket, {"type": "error", "error": exc.to_dict()["error"]})
+            await self._safe_close(websocket)
 
     async def _stream_session(
         self, websocket: WebSocket, settings: Settings, handshake: dict[str, Any], permit: Any
@@ -177,7 +177,7 @@ class ASRService:
             language=handshake.get("language"),
         )
         pool = self.config.snapshot()
-        eligible, exhausted, _ = self.router.candidates("stream")
+        eligible, exhausted, _ = await self.router.candidates_async("stream", pool=pool)
         if not eligible:
             error = (
                 QuotaExceeded(
@@ -215,7 +215,7 @@ class ASRService:
                 except RemoteQuotaExhausted as exc:
                     reasons.append(f"{spec.name}: 厂商回报额度用尽：{exc.message}")
                     logger.warning("实时识别账号 %s 厂商额度用尽，校准并尝试下一家：%s", spec.name, exc.message)
-                    self.router._calibrate_exhausted(spec, "stream")
+                    await asyncio.to_thread(self.router._calibrate_exhausted, spec, "stream")
                     continue
                 except ProviderError as exc:
                     reasons.append(f"{spec.name}: {exc.message}")
@@ -238,8 +238,11 @@ class ASRService:
                     return
                 seconds = max(0.0, float(getattr(session, "audio_seconds", 0.0)))
                 if permit is not None:
-                    permit.commit(seconds=seconds)
+                    await commit_permit(permit, seconds)
                 await self.quota.commit(reservation, actual_base=seconds, duration_seconds=seconds)
+                if text is None:
+                    await self._safe_close(websocket)
+                    return
                 await self._safe_send(
                     websocket,
                     {
@@ -259,10 +262,11 @@ class ASRService:
                 await self._safe_close(websocket)
                 return
             finally:
-                await self._safe_session_close(session)
-                # commit 之后 release 是空操作；失败/异常路径一律归还预占，
-                # 避免该账号的 stream 额度被永久占死直到进程重启。
-                await self.quota.release(reservation)
+                try:
+                    await self._safe_session_close(session)
+                finally:
+                    # 关闭被取消时也归还未结算预占。
+                    await self.quota.release(reservation)
 
         error = ProviderUnavailable(
             "实时识别：账号池内所有账号连接失败：\n" + "\n".join(f"- {r}" for r in reasons),
@@ -291,49 +295,52 @@ class ASRService:
             raise BadRequest('第一帧必须是 {"type":"start"}')
         return payload
 
-    async def _pump(self, websocket: WebSocket, session: Any, settings: Settings) -> str:
-        """双向转发。返回最终文本。
-
-        并发语义：
-          * 上游（客户端→厂商）结束 = 客户端发 {"type":"end"}，此时通知厂商收尾；
-          * 下游（厂商→客户端）收到 final 即结束；
-          * 任一侧异常：取消另一侧并抛给上层（由上层决定报错）。
-        """
+    async def _pump(self, websocket: WebSocket, session: Any, settings: Settings) -> str | None:
+        """仅 end 等待厂商收尾；None 表示取消或断开，照常结算已发送音频但不回 final。"""
         segments: list[str] = []
-        last_partial = {"text": ""}
+        partial = ""
+        final = ""
+        idle = max(0.001, settings.stream_idle_timeout_seconds)
 
-        async def upstream() -> None:
-            while True:
-                message = await websocket.receive()
-                if message.get("type") == "websocket.disconnect":
-                    return
-                chunk = message.get("bytes")
-                if chunk:
-                    await session.send_audio(chunk)
-                    continue
-                raw = message.get("text")
-                if not raw:
-                    continue
-                try:
-                    payload = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                kind = payload.get("type")
-                if kind == "end":
-                    await session.finish()
-                    return
-                if kind == "cancel":
-                    return
+        async def upstream() -> bool:
+            try:
+                async with asyncio.timeout(idle) as timer:
+                    while True:
+                        message = await websocket.receive()
+                        if message.get("type") == "websocket.disconnect":
+                            return False
+                        chunk = message.get("bytes")
+                        if chunk:
+                            await session.send_audio(chunk)
+                            timer.reschedule(asyncio.get_running_loop().time() + idle)
+                            continue
+                        try:
+                            payload = json.loads(message.get("text") or "{}")
+                        except json.JSONDecodeError:
+                            continue
+                        kind = payload.get("type") if isinstance(payload, dict) else None
+                        if kind == "cancel":
+                            return False
+                        if kind == "end":
+                            await session.finish()
+                            return True
+            except TimeoutError as exc:
+                raise ProviderTimeout("实时识别：音频流空闲超时") from exc
 
         async def downstream() -> None:
+            nonlocal partial, final
             while True:
                 event = await session.receive()
                 if event is None:
                     return
+                if event.type == StreamEventType.FINAL:
+                    # 由上层统一发送一次带时长的 final，避免取消时仍透传结果。
+                    final = event.text
+                    return
                 if event.type == StreamEventType.SEGMENT and event.text:
                     segments.append(event.text)
                 elif event.type == StreamEventType.PARTIAL and event.text:
-                    last_partial["text"] = event.text
+                    partial = event.text
                 await self._safe_send(websocket, event.as_dict())
                 if event.finished:
                     return
@@ -341,37 +348,29 @@ class ASRService:
         up = asyncio.create_task(upstream(), name="asr-ws-upstream")
         down = asyncio.create_task(downstream(), name="asr-ws-downstream")
         try:
-            done, _pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
-            if down not in done:
-                # 客户端已结束（或断开），给厂商一点时间把 final 吐出来
+            done, _ = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+            if up in done and not up.result():
+                return None
+            if down in done:
+                down.result()
+            else:
                 try:
-                    await asyncio.wait_for(down, timeout=max(10.0, settings.stream_idle_timeout_seconds))
-                except asyncio.TimeoutError:
+                    await asyncio.wait_for(down, timeout=idle)
+                except TimeoutError:
                     logger.warning("实时识别：等待厂商 final 超时，按已收到结果收尾")
-                    down.cancel()
-            for task in (up, down):
-                if not task.done():
-                    task.cancel()
-            # 传播异常（若是厂商错误，交给上层翻译）
-            for task in (up, down):
-                if task.done() and not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        raise exc
+            return final or "".join(segments) or partial
         finally:
             for task in (up, down):
                 if not task.done():
                     task.cancel()
-        if segments:
-            return "".join(segments)
-        return last_partial["text"]
+            await asyncio.gather(up, down, return_exceptions=True)
 
     # ------------------------------------------------------------------ #
     # 工具
     # ------------------------------------------------------------------ #
     @staticmethod
     def _check_size(data: bytes, settings: Settings) -> None:
-        limit = int(settings.max_upload_mb * _MB)
+        limit = byte_limit(settings.max_upload_mb)
         if limit > 0 and len(data) > limit:
             raise BadRequest(
                 f"音频过大：{len(data) / _MB:.1f}MB 超过上限 {settings.max_upload_mb:.0f}MB",

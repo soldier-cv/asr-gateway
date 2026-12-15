@@ -30,6 +30,7 @@ import uuid
 from typing import Any
 
 from .. import net
+from ..uploads import audio_worker
 from ..audio import pcm_duration_seconds
 from ..config import ProviderSpec, Settings
 from ..errors import (
@@ -105,6 +106,10 @@ def build_asr_client(*, secret_id: str, secret_key: str, region: str, timeout: f
     return asr_client.AsrClient(cred, region, client_profile)
 
 
+def _encode_audio(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
 class TencentProvider(ASRProvider):
     """一个腾讯云账号（= 一个额度池成员）。"""
 
@@ -141,7 +146,7 @@ class TencentProvider(ASRProvider):
         client = self._get_client()
         timeout = timeout or self.settings.request_timeout_seconds
         try:
-            return await asyncio.wait_for(asyncio.to_thread(lambda: getattr(client, action)(request)), timeout)
+            return await asyncio.wait_for(audio_worker(getattr(client, action), request), timeout)
         except asyncio.TimeoutError as exc:
             raise ProviderTimeout(
                 f"腾讯云 {action} 调用超时（>{timeout:.0f}s）",
@@ -224,7 +229,6 @@ class TencentProvider(ASRProvider):
             "EngSerViceType": self.engine_short,
             "SourceType": 1,  # 1=音频数据直传（base64）
             "VoiceFormat": audio.format or "wav",
-            "Data": base64.b64encode(data).decode("ascii"),
             "DataLen": len(data),
         }
         # 腾讯云官方：InputSampleRate 仅支持 8000，且仅适用于 pcm 格式
@@ -238,6 +242,7 @@ class TencentProvider(ASRProvider):
             payload["InputSampleRate"] = 8000
         req = models.SentenceRecognitionRequest()
         req.from_json_string(json.dumps(payload))
+        req.Data = await audio_worker(_encode_audio, data)
         resp = await self._call(req, "SentenceRecognition")
         text = str(getattr(resp, "Result", "") or "")
         audio_ms = getattr(resp, "AudioDuration", None)
@@ -257,57 +262,66 @@ class TencentProvider(ASRProvider):
     async def transcribe_file(self, audio: AudioInput, *, timeout: float) -> TranscriptResult:
         from tencentcloud.asr.v20190614 import models
 
-        payload: dict[str, Any] = {
-            "EngineModelType": self.engine_file,
-            "ChannelNum": max(1, int(audio.channels or 1)),
-            "ResTextFormat": 1 if audio.url else 0,  # 0=返回文本；1=附带时间戳（URL 场景更常用）
-            "SourceType": 0 if audio.url else 1,
-        }
-        if audio.url:
-            payload["Url"] = audio.url
-        else:
-            data = audio.require_data()
-            payload["Data"] = base64.b64encode(data).decode("ascii")
-            payload["DataLen"] = len(data)
-        create_req = models.CreateRecTaskRequest()
-        create_req.from_json_string(json.dumps(payload))
-        create_resp = await self._call(create_req, "CreateRecTask")
-        task_id = getattr(getattr(create_resp, "Data", None), "TaskId", None)
-        if task_id is None:
-            raise ProviderError(
-                "腾讯云 CreateRecTask 未返回 TaskId",
-                provider=self.name,
-                provider_type=self.provider_type,
-                retryable=True,
-            )
-        poll_interval = max(0.05, float(self.settings.file_poll_interval_seconds))
-        deadline = time.monotonic() + max(1.0, timeout)
-        status_payload: dict[str, Any] = {}
-        while True:
-            status_req = models.DescribeTaskStatusRequest()
-            status_req.from_json_string(json.dumps({"TaskId": int(task_id)}))
-            status_resp = await self._call(status_req, "DescribeTaskStatus", timeout=max(10.0, timeout))
-            data_obj = getattr(status_resp, "Data", None)
-            status = int(getattr(data_obj, "Status", 0) or 0)
-            if status == 2:  # 2=识别完成
-                return self._build_file_result(data_obj, audio, task_id)
-            if status == 3:  # 3=识别失败
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        def remaining() -> float:
+            left = deadline - loop.time()
+            if left <= 0:
+                raise TimeoutError
+            return min(left, self.settings.request_timeout_seconds)
+
+        async def create() -> int:
+            # 不把大段 Base64 再做 JSON 序列化/反序列化，也不在轮询阶段持有它。
+            req = models.CreateRecTaskRequest()
+            req.EngineModelType = self.engine_file
+            req.ChannelNum = max(1, int(audio.channels or 1))
+            req.ResTextFormat = 1 if audio.url else 0
+            req.SourceType = 0 if audio.url else 1
+            if audio.url:
+                req.Url = audio.url
+            else:
+                data = audio.require_data()
+                req.DataLen = len(data)
+                req.Data = await audio_worker(_encode_audio, data)
+            resp = await self._call(req, "CreateRecTask", timeout=remaining())
+            task_id = getattr(getattr(resp, "Data", None), "TaskId", None)
+            if task_id is None:
                 raise ProviderError(
-                    f"腾讯云录音文件识别失败：{getattr(data_obj, 'ErrorMsg', '') or '未知原因'}",
-                    provider=self.name,
-                    provider_type=self.provider_type,
-                    retryable=True,
-                    details={"task_id": int(task_id)},
+                    "腾讯云 CreateRecTask 未返回 TaskId",
+                    provider=self.name, provider_type=self.provider_type, retryable=True,
                 )
-            status_payload = {"task_id": int(task_id), "status": status}
-            if time.monotonic() >= deadline:
-                raise ProviderTimeout(
-                    f"腾讯云录音文件识别等待超时（>{timeout:.0f}s，最后状态={status}）",
-                    provider=self.name,
-                    provider_type=self.provider_type,
-                    details=status_payload,
-                )
-            await asyncio.sleep(poll_interval)
+            return int(task_id)
+
+        poll_interval = max(0.05, float(self.settings.file_poll_interval_seconds))
+        status_payload: dict[str, Any] = {}
+        try:
+            async with asyncio.timeout_at(deadline):
+                remaining()
+                task_id = await create()
+                status_payload["task_id"] = task_id
+                while True:
+                    req = models.DescribeTaskStatusRequest()
+                    req.TaskId = task_id
+                    resp = await self._call(req, "DescribeTaskStatus", timeout=remaining())
+                    remaining()  # 即使 SDK 迟到返回成功，也不能越过总预算。
+                    data_obj = getattr(resp, "Data", None)
+                    status = int(getattr(data_obj, "Status", 0) or 0)
+                    if status == 2:
+                        return self._build_file_result(data_obj, audio, task_id)
+                    if status == 3:
+                        raise ProviderError(
+                            f"腾讯云录音文件识别失败：{getattr(data_obj, 'ErrorMsg', '') or '未知原因'}",
+                            provider=self.name, provider_type=self.provider_type, retryable=True,
+                            details={"task_id": task_id},
+                        )
+                    status_payload["status"] = status
+                    await asyncio.sleep(min(poll_interval, deadline - loop.time()))
+        except TimeoutError as exc:
+            raise ProviderTimeout(
+                f"腾讯云录音文件识别等待超时（>{timeout:g}s）",
+                provider=self.name, provider_type=self.provider_type, details=status_payload,
+            ) from exc
 
     def _build_file_result(self, data_obj: Any, audio: AudioInput, task_id: Any) -> TranscriptResult:
         segments: list[Segment] = []
