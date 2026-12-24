@@ -162,7 +162,7 @@ docker compose -f docker-compose.local.yml down
 ## 文档与开发
 
 - [docs/INTEGRATION.md](docs/INTEGRATION.md)：调用方接入指南（HTTP / WebSocket / MCP）
-- [docs/architecture-and-ops.md](docs/architecture-and-ops.md)：设计理念、架构说明、令牌计价、WS 协议、MCP 配置与 Alembic 升级运维
+- [docs/architecture-and-ops.md](docs/architecture-and-ops.md)：设计理念、架构说明、令牌与管理面（含令牌计价）、WS 协议、MCP 配置与 Alembic 升级运维
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 - [.env.example](.env.example)：环境变量完整模板
 
