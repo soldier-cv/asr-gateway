@@ -13,7 +13,8 @@
     因此凡是发往厂商（腾讯云）的 httpx / websockets / SDK 客户端，都必须：
       * httpx:      ``trust_env=False``（不读 *_PROXY / .netrc）
       * websockets: ``proxy=None``（显式关闭代理，websockets>=14 默认 proxy=True 会读环境变量）
-      * SDK:        打补丁把 ``_get_proxy_from_env`` 置空 + 客户端 session ``trust_env=False``
+      * SDK:        打补丁清空 ``ProxyConnection.proxy`` + 客户端 session ``trust_env=False``
+                    （旧版 SDK 另把 ``_get_proxy_from_env`` 置空）
     全部集中在本模块实现，任何其它模块不得自行 new 客户端。
 """
 
@@ -47,11 +48,16 @@ _sdk_patch_applied = False
 def install_sdk_direct_connect() -> bool:
     """把腾讯官方 SDK 的 HTTP 层改成「永不使用代理」。幂等。
 
-    SDK（tencentcloud-sdk-python 3.x）内部用 requests.Session，且会主动从环境变量
-    读代理（``common/http/request.py::_get_proxy_from_env``）。我们做两件事：
-      1. 让 ``_get_proxy_from_env`` 永远返回 None；
-      2. 补一层保险：把 session 的 ``trust_env`` 关掉（否则 requests 仍会自己读环境变量）。
-    只改这两点，签名、重试、序列化仍全部由官方 SDK 负责（禁止手写 TC3-HMAC-SHA256）。
+    SDK（tencentcloud-sdk-python 3.x）内部用 requests.Session，代理来源随版本不同：
+      * <=3.1.231：``common/http/request.py::_get_proxy_from_env`` 在构造时把环境变量
+        代理写进 ``ProxyConnection.proxy``，请求时作为显式 ``proxies`` 传给 requests；
+      * >=3.1.232：该函数被删除，``proxy`` 为空时 ``self.proxy`` 为 None，由 requests
+        在发请求时按 session 的 ``trust_env`` 读取 *_PROXY。
+    我们做的事：
+      1. 旧版 SDK 存在 ``_get_proxy_from_env`` 时，让它永远返回 None；
+      2. 包装 ``ProxyConnection.__init__``：构造后强制 ``self.proxy = None``，
+         并把 session 的 ``trust_env`` 关掉（否则 requests 仍会自己读环境变量）。
+    只改这几点，签名、重试、序列化仍全部由官方 SDK 负责（禁止手写 TC3-HMAC-SHA256）。
     """
     global _sdk_patch_applied
     if _sdk_patch_applied:
@@ -62,16 +68,19 @@ def install_sdk_direct_connect() -> bool:
         logger.warning("未能加载腾讯 SDK，跳过直连补丁：%s", exc)
         return False
 
-    def _no_proxy(*_args: Any, **_kwargs: Any) -> None:
-        return None
+    # 3.1.232 起 SDK 不再有这个内部函数；缺失时跳过，直连由下面的 __init__ 包装保证。
+    if hasattr(sdk_request, "_get_proxy_from_env"):
 
-    sdk_request._get_proxy_from_env = _no_proxy
+        def _no_proxy(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        sdk_request._get_proxy_from_env = _no_proxy
 
     original_init = sdk_request.ProxyConnection.__init__
 
     @functools.wraps(original_init)
     def patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        kwargs["proxy"] = None  # 显式关闭代理（None 会被 SDK 再查一次环境变量，故上面已置空查询函数）
+        kwargs["proxy"] = None  # 显式关闭代理（旧版 SDK 收到 None 会再查环境变量，故上面已置空查询函数）
         original_init(self, *args, **kwargs)
         try:
             self._session.trust_env = False  # 双保险：requests 不去读 *_PROXY
