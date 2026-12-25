@@ -3,7 +3,7 @@
 * ``isolate_shared_process_state``（autouse）：每个用例结束后把 ``os.environ``
   和腾讯 SDK 的代理单例恢复到进入该用例之前。这两样都是进程级共享状态：
   ``load_dotenv`` 会绕过 monkeypatch 直接写环境变量；``install_sdk_direct_connect``
-  会替换 ``ProxyConnection.__init__`` 与 ``_get_proxy_from_env``。只还原其中一个，
+  会替换 ``ProxyConnection.__init__``（旧版 SDK 还会替换 ``_get_proxy_from_env``）。只还原其中一个，
   下一个用例的「未打补丁对照」就会读不到代理。
 * ``clean_env``（autouse）：每个用例开始时清掉代理环境变量和引导 API Key，
   避免本机全局 HTTP(S)_PROXY 让断言随机器漂移。代理隔离用例会在自己的

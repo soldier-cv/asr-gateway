@@ -480,6 +480,11 @@ def run(coro: Any) -> Any:
 # 在本模块导入时立刻抓住「出厂」实现。此时还没有任何用例调用
 # install_sdk_direct_connect()，ProxyConnection.__init__ / _get_proxy_from_env
 # 仍是 SDK 源码里的函数对象。
+# tencentcloud-sdk-python >=3.1.232 删除了 ``_get_proxy_from_env``。用哨兵表示「该属性不存在」，
+# 恢复时要把后来被加上的属性删掉，而不是写成 None。
+SDK_GET_PROXY_MISSING = object()
+
+
 def snapshot_sdk_proxy_state() -> dict[str, Any]:
     """抓住腾讯 SDK 代理相关的三个进程级单例（函数对象 + 补丁旗标）。"""
     from tencentcloud.common.http import request as sdk_request
@@ -487,7 +492,7 @@ def snapshot_sdk_proxy_state() -> dict[str, Any]:
     from asr_gateway import net
 
     return {
-        "get_proxy": sdk_request._get_proxy_from_env,
+        "get_proxy": getattr(sdk_request, "_get_proxy_from_env", SDK_GET_PROXY_MISSING),
         "init": sdk_request.ProxyConnection.__init__,
         "patched": net._sdk_patch_applied,
     }
@@ -503,7 +508,11 @@ def restore_sdk_proxy_state(snap: dict[str, Any]) -> None:
 
     from asr_gateway import net
 
-    sdk_request._get_proxy_from_env = snap["get_proxy"]
+    if snap["get_proxy"] is SDK_GET_PROXY_MISSING:
+        if hasattr(sdk_request, "_get_proxy_from_env"):
+            delattr(sdk_request, "_get_proxy_from_env")
+    else:
+        sdk_request._get_proxy_from_env = snap["get_proxy"]
     sdk_request.ProxyConnection.__init__ = snap["init"]
     net._sdk_patch_applied = bool(snap["patched"])
 
