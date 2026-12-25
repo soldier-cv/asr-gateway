@@ -1,5 +1,5 @@
 # 前端构建：Vue 3 + Vite → web/dist（产物由运行镜像的 FastAPI 同进程托管）
-FROM node:20-alpine AS web
+FROM node:26-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --registry=https://registry.npmmirror.com
