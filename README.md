@@ -7,7 +7,14 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Vue%203-009688)
 
-![ASR 网关控制台首次初始化向导](docs/screenshots/console-setup.png)
+![ASR 网关控制台仪表盘：运行状态、账号池本月额度健康与近 7 天点数趋势](docs/screenshots/console-dashboard.png)
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/console-providers.png" alt="提供商账号页：腾讯云、百度智能云与本地自建 ASR 账号池" /><br /><sub>提供商账号：多厂商账号池、优先级与密钥配置状态</sub></td>
+    <td width="50%"><img src="docs/screenshots/console-usage.png" alt="用量报表页：近 30 天点数消耗趋势与按令牌明细" /><br /><sub>用量报表：近 30 天点数趋势与按调用令牌明细</sub></td>
+  </tr>
+</table>
 
 **获取与入口**：[克隆源码](#快速开始) · [调用方对接指南](docs/INTEGRATION.md) · [架构与运维文档](docs/architecture-and-ops.md) · [更新日志](CHANGELOG.md)
 
