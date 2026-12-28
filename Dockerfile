@@ -8,7 +8,7 @@ RUN npm run build
 
 # ASR 网关运行镜像
 # 依赖安装走阿里云 PyPI 镜像（本机直连 PyPI 不稳，见 CI 排障记录）
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
